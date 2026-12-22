@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <type_traits>
 #include <vector>
 
@@ -33,6 +34,10 @@ at::Tensor select_blocks(const at::Tensor& pixels, int64_t cols, T threshold) {
         if (std::abs(x[0] - y[0]) > threshold ||
             std::abs(x[length - 1] - y[length - 1]) > threshold)
           return false;
+        // A byte match proves equality for finite pixels. On a mismatch
+        // compare numerically so that signed zeros still match.
+        if (threshold == 0 && std::memcmp(x, y, length * sizeof(T)) == 0)
+          continue;
         if constexpr (std::is_same_v<T, float>) {
           int bad = 0;
           for (int64_t i = 0; i < length; ++i)
