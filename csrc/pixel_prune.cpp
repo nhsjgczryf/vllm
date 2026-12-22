@@ -14,8 +14,9 @@ namespace {
 
 // [merged tokens, patches per token, channels, pixels per patch].
 // The channel stride skips the duplicate temporal frames.
-template <typename T>
-at::Tensor select_blocks(const at::Tensor& pixels, int64_t cols, T threshold) {
+template <typename T, typename Limit>
+at::Tensor select_blocks(const at::Tensor& pixels, int64_t cols,
+                         Limit threshold) {
   const int64_t n = pixels.size(0);
   const int64_t length = pixels.size(3);
   const auto* data = pixels.const_data_ptr<T>();
@@ -23,25 +24,45 @@ at::Tensor select_blocks(const at::Tensor& pixels, int64_t cols, T threshold) {
   auto* out = indices.data_ptr<int64_t>();
   int64_t count = 0;
 
+  // Check the opposite corner before scanning flat runs at the top left.
+  const auto last = (pixels.size(1) - 1) * pixels.stride(1) +
+                    (pixels.size(2) - 1) * pixels.stride(2) + length - 1;
   auto similar = [&](const T* a, const T* b) {
     if (a == b) return true;
+    if (std::abs(Limit(a[0]) - Limit(b[0])) > threshold ||
+        std::abs(Limit(a[last]) - Limit(b[last])) > threshold)
+      return false;
     for (int64_t p = 0; p < pixels.size(1); ++p) {
       for (int64_t c = 0; c < pixels.size(2); ++c) {
         auto offset = p * pixels.stride(1) + c * pixels.stride(2);
         const T* x = a + offset;
         const T* y = b + offset;
-        // Reject different blocks before scanning a whole channel.
-        if (std::abs(x[0] - y[0]) > threshold ||
-            std::abs(x[length - 1] - y[length - 1]) > threshold)
+        // Promote half types to float before subtracting. Byte inputs
+        // still use integer subtraction.
+        if (std::abs(Limit(x[0]) - Limit(y[0])) > threshold ||
+            std::abs(Limit(x[length - 1]) - Limit(y[length - 1])) > threshold)
           return false;
-        // A byte match proves equality for finite pixels. On a mismatch
-        // compare numerically so that signed zeros still match.
         if (threshold == 0 && std::memcmp(x, y, length * sizeof(T)) == 0)
           continue;
-        if constexpr (std::is_same_v<T, float>) {
+        if constexpr (!std::is_same_v<T, uint8_t>) {
+          if (threshold == 0) {
+            // A byte mismatch can be just the sign bit of zero.
+            for (int64_t i = 0; i < length; ++i) {
+              if (x[i] != y[i]) return false;
+            }
+            continue;
+          }
+        }
+        if constexpr (std::is_same_v<T, at::Half>) {
+          // Skip identical planes before converting FP16 values individually.
+          if (std::memcmp(x, y, length * sizeof(T)) == 0) continue;
+          for (int64_t i = 0; i < length; ++i) {
+            if (std::abs(float(x[i]) - float(y[i])) > threshold) return false;
+          }
+        } else if constexpr (!std::is_same_v<T, uint8_t>) {
           int bad = 0;
           for (int64_t i = 0; i < length; ++i)
-            bad |= std::abs(x[i] - y[i]) > threshold;
+            bad |= std::abs(float(x[i]) - float(y[i])) > threshold;
           if (bad) return false;
         } else {
           T max_diff = 0;
@@ -93,11 +114,19 @@ at::Tensor pixel_prune(const at::Tensor& pixels, int64_t cols,
     return select_blocks<uint8_t>(pixels, cols,
                                   static_cast<uint8_t>(threshold));
   }
-  TORCH_CHECK(pixels.scalar_type() == at::kFloat, "Expected float32 or uint8");
   // Match the reference comparison of a float32 distance to a double.
   float limit = static_cast<float>(threshold);
   if (limit > threshold) limit = std::nextafter(limit, 0.0f);
-  return select_blocks<float>(pixels, cols, limit);
+  switch (pixels.scalar_type()) {
+    case at::kFloat:
+      return select_blocks<float>(pixels, cols, limit);
+    case at::kHalf:
+      return select_blocks<at::Half>(pixels, cols, limit);
+    case at::kBFloat16:
+      return select_blocks<at::BFloat16>(pixels, cols, limit);
+    default:
+      TORCH_CHECK(false, "Expected float32, float16, bfloat16 or uint8");
+  }
 }
 
 }  // namespace

@@ -49,7 +49,8 @@ def select_merged_indices(
                 std = frame.new_tensor(image_std).view(1, 3, 1)
                 mean = frame.new_tensor(image_mean).view(1, 3, 1)
                 frame = (frame * std).add_(mean)
-        frame = frame.float()
+        if frame.dtype not in (torch.float32, torch.float16, torch.bfloat16):
+            frame = frame.float()
     if frame.stride(-1) != 1:
         frame = frame.contiguous()
 

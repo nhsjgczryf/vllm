@@ -11,7 +11,9 @@ from vllm.model_executor.models.qwen3_vl import Qwen3VLForConditionalGeneration
 from vllm.multimodal.pixelprune import _byte_threshold, select_merged_indices
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.uint8])
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, torch.uint8, torch.float16, torch.bfloat16]
+)
 @pytest.mark.parametrize("strided", [False, True])
 def test_packed_images(dtype, strided):
     # A 1x3 gradient followed by a 2x2 grid. Frame 1 is not selector input.
@@ -20,7 +22,7 @@ def test_packed_images(dtype, strided):
     x.view(-1, 3, 2, 256)[:, :, 1].random_()
     x = x.view(-1, 1536)
     grid = torch.tensor([[1, 2, 6], [1, 4, 4]])
-    if dtype == torch.float32:
+    if dtype != torch.uint8:
         # Use a power-of-two scale to make the boundary exactly representable.
         x = x / 256
         threshold = 4 / 256
@@ -119,3 +121,21 @@ def test_signed_zero_and_nonuniform_std():
     std, mean = (0.5, 0.25, 0.5), (0.5, 0.5, 0.5)
     assert select_merged_indices(x, grid, 2, 2, 0.0625, std, mean)[0].tolist() == [0]
     assert select_merged_indices(x, grid, 2, 2, 0.0624, std, mean)[0].tolist() == [0, 1]
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_low_precision_distance(dtype):
+    # Subtracting in the input dtype would round 0.5 + eps/8 down to 0.5.
+    eps = torch.finfo(dtype).eps
+    x = torch.zeros((8, 1536), dtype=dtype)
+    grid = torch.tensor([[1, 2, 4]])
+    x[4:, 11] = -0.0
+    assert select_merged_indices(x, grid, 2, 2, 0)[0].tolist() == [0]
+    for index in (0, 19, 255):
+        x.zero_()
+        x[0, index] = 0.5
+        x[4, index] = -eps / 8
+        for threshold in (0.5, 0.5 + eps / 8):
+            got = select_merged_indices(x, grid, 2, 2, threshold)
+            ref = select_merged_indices(x.float(), grid, 2, 2, threshold)
+            assert torch.equal(got[0], ref[0])

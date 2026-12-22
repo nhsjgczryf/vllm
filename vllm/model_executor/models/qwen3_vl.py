@@ -1743,6 +1743,7 @@ class Qwen3VLForConditionalGeneration(
     }
 
     supports_encoder_tp_data = True
+    supports_mrope_media_offsets = True
 
     # To ensure correct weight loading and mapping.
     hf_to_vllm_mapper = WeightsMapper(
@@ -2763,9 +2764,11 @@ class Qwen3VLForConditionalGeneration(
                     grid_indices = full_grid[:, :remainder]
                     llm_pos_ids_list.append(grid_indices + text_len + st_idx)
             else:
-                # Normal case: frame has exactly the expected tokens.
+                # EVS can assign only part of the grid to this frame.
                 grid_indices = np.indices((1, llm_grid_h, llm_grid_w)).reshape(3, -1)
-                llm_pos_ids_list.append(grid_indices + text_len + st_idx)
+                llm_pos_ids_list.append(
+                    grid_indices[:, :actual_num_tokens] + text_len + st_idx
+                )
 
             if keep_indices_tensor is None:
                 next_pos = int(llm_pos_ids_list[-1].max()) + 1
@@ -2787,6 +2790,7 @@ class Qwen3VLForConditionalGeneration(
         multimodal_embeddings: MultiModalEmbeddings,
         mrope_positions: torch.LongTensor,
         num_computed_tokens: int,
+        media_offsets: list[int] | None = None,
     ) -> tuple[MultiModalEmbeddings, torch.Tensor, int]:
         """
         Update part of input mrope positions (starting with
@@ -2803,6 +2807,7 @@ class Qwen3VLForConditionalGeneration(
             mrope_positions: Existing mrope positions (3, N) for entire
                 sequence
             num_computed_tokens: A number of computed tokens so far.
+            media_offsets: Physical starts of unsliced placeholders.
 
         Returns:
             Tuple of (multimodal_embeddings, mrope_positions,
@@ -2810,6 +2815,7 @@ class Qwen3VLForConditionalGeneration(
         """
         return self._recompute_mrope_positions(
             input_ids=input_ids,
+            media_offsets=media_offsets,
             multimodal_embeddings=multimodal_embeddings,
             mrope_positions=mrope_positions,
             num_computed_tokens=num_computed_tokens,
@@ -2827,6 +2833,7 @@ class Qwen3VLForConditionalGeneration(
         vision_start_token_id: int,
         image_token_id: int,
         video_token_id: int,
+        media_offsets: list[int] | None = None,
     ) -> tuple[MultiModalEmbeddings, torch.Tensor, int]:
         # Device
         device = (
@@ -2865,6 +2872,7 @@ class Qwen3VLForConditionalGeneration(
             vision_start_token_id,
             image_token_id,
             video_token_id,
+            media_offsets=media_offsets,
         )
 
         return tuple(mm_embeddings_out), positions, mrope_positions_delta

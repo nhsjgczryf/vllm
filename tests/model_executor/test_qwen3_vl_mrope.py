@@ -235,3 +235,158 @@ def test_match_qwen3vl_mrope_evs_on(
     )
 
     assert torch.equal(actual_mrope, expected_mrope_masked)
+
+
+def _prefill(ids, spans, cuts, *, offsets=True):
+    positions = torch.arange(len(ids)).repeat(3, 1)
+    start = 0
+    for end in [*cuts, len(ids)]:
+        chunks, origins = [], []
+        for origin, rows in spans:
+            lo, hi = max(start, origin), min(end, origin + len(rows))
+            if lo < hi:
+                chunks.append(rows[lo - origin : hi - origin])
+                origins.append(origin)
+        _, positions, delta = (
+            Qwen3VLForConditionalGeneration._recompute_mrope_positions(
+                input_ids=ids,
+                multimodal_embeddings=chunks,
+                mrope_positions=positions,
+                num_computed_tokens=start,
+                vision_start_token_id=4,
+                image_token_id=9,
+                video_token_id=3,
+                media_offsets=origins if offsets else None,
+            )
+        )
+        start = end
+    return positions, delta
+
+
+def _image_prompt(images, trailing=True):
+    # Build the dense layout first, then delete only the dropped visual columns.
+    ids, spans, dense, mask = [], [], [], []
+    pos = 0
+    for i, (prefix, h, w, keep) in enumerate(images):
+        for token in [8] * prefix + [4]:
+            ids.append(token)
+            dense.append([pos] * 3)
+            mask.append(True)
+            pos += 1
+        rows = []
+        for k in range(h * w):
+            y, x = divmod(k, w)
+            dense.append([pos, pos + y, pos + x])
+            mask.append(k in keep)
+            if k in keep:
+                rows.append([0, y, x, max(h, w), 0])
+        spans.append((len(ids), torch.tensor(rows)))
+        ids.extend([9] * len(rows))
+        pos += max(h, w)
+        if trailing or i + 1 < len(images):
+            ids.append(5)
+            dense.append([pos] * 3)
+            mask.append(True)
+            pos += 1
+    if trailing:
+        ids.append(8)
+        dense.append([pos] * 3)
+        mask.append(True)
+        pos += 1
+    return ids, spans, torch.tensor(dense)[mask].T, pos - len(ids)
+
+
+@pytest.mark.parametrize("prefix", [0, 63])
+def test_evs_two_image_cursor(prefix):
+    if prefix:
+        images = [(prefix, 8, 8, range(64)), (0, 8, 8, range(64))]
+    else:
+        images = [(0, 8, 8, [0]), (0, 6, 2, [0])]
+    ids, spans, expected, delta = _image_prompt(images)
+    assert delta == (-112 if prefix else 12)
+    if not prefix:
+        assert ids == [4, 9, 5, 4, 9, 5, 8]
+        assert expected[0].tolist() == [0, 1, 9, 10, 11, 17, 18]
+    for cut in range(len(ids)):
+        for explicit in (False, True):
+            pos, actual = _prefill(ids, spans, [cut], offsets=explicit)
+            assert torch.equal(pos, expected)
+            assert actual == delta
+
+
+def test_evs_random_image_chunks():
+    rng = random.Random(396)
+    for case in range(1000):
+        images = []
+        for i in range(1 + case % 3):
+            h, w = rng.randint(1, 9), rng.randint(1, 9)
+            n = h * w
+            keep = {0}
+            if (case + i) % 3 == 1:
+                keep.update(range(n))
+            elif (case + i) % 3 == 2:
+                keep.update(rng.sample(range(n), rng.randrange(n)))
+            images.append((rng.randrange(8), h, w, keep))
+        ids, spans, expected, delta = _image_prompt(images, trailing=case % 2)
+        cuts = sorted(rng.sample(range(1, len(ids)), min(5, len(ids) - 1)))
+        for explicit in (False, True):
+            pos, actual = _prefill(ids, spans, cuts, offsets=explicit)
+            assert torch.equal(pos, expected), case
+            assert actual == delta, case
+
+
+def test_evs_image_video_chunks():
+    # The scheduler lumps two video tokens into the first frame. The encoder
+    # actually kept both in the second frame. Each frame has a timestamp.
+    video = [7, 4, 3, 3, 5, 7, 4, 5]
+    ids = [4, 9, 5] + video + [4, 9, 5, 8]
+    video_rows = [
+        [0, 0, 0, 0, 0],
+        [1, 1, 1, 1, 0],
+        [4, 4, 4, 0, 0],
+        [5, 5, 5, 0, 0],
+        [6, 6, 6, 1, 0],
+        [7, 7, 8, 0, 1],
+        [7, 8, 7, 0, 1],
+        [9, 9, 9, 0, 0],
+    ]
+    spans = [
+        (1, torch.tensor([[0, 0, 0, 8, 0]])),
+        (3, torch.tensor(video_rows)),
+        (12, torch.tensor([[0, 0, 0, 6, 0]])),
+    ]
+    expected = torch.tensor(
+        [[0] * 3, [1] * 3, [9] * 3]
+        + [[x + 10 for x in row[:3]] for row in video_rows]
+        + [[20] * 3, [21] * 3, [27] * 3, [28] * 3]
+    ).T
+    for cuts in [[], list(range(1, len(ids))), *([i] for i in range(1, len(ids)))]:
+        pos, delta = _prefill(ids, spans, cuts)
+        assert torch.equal(pos, expected)
+        assert delta == 29 - len(ids)
+
+
+@pytest.mark.parametrize("counts", [(2, 0), (0, 2), (5, 0)])
+def test_evs_video_placeholder_length(counts):
+    # A partial or lumped frame must not change the physical prompt length.
+    cfg = DummyConfig()
+    ids = [8]
+    for count in counts:
+        ids.extend([7, VISION_START_TOKEN_ID] + [VIDEO_TOKEN_ID] * count)
+        ids.append(VISION_END_TOKEN_ID)
+    feature = MultiModalFeatureSpec(
+        data=MultiModalKwargsItem(
+            {
+                "video_grid_thw": MultiModalFieldElem(
+                    data=torch.tensor([2, 2, 2]), field=None
+                )
+            }
+        ),
+        modality="video",
+        identifier="video",
+        mm_position=PlaceholderRange(offset=1, length=len(ids) - 1),
+    )
+    pos, _ = Qwen3VLForConditionalGeneration._get_mrope_input_positions(
+        ids, [feature], cfg
+    )
+    assert pos.shape == (3, len(ids))

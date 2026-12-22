@@ -159,6 +159,7 @@ def recompute_mrope_positions(
     vision_start_token_id: int,
     image_token_id: int,
     video_token_id: int,
+    media_offsets: list[int] | None = None,
 ) -> tuple[torch.LongTensor, int]:
     """
     Update part of input mrope positions.
@@ -197,11 +198,14 @@ def recompute_mrope_positions(
             and vision start / end tokens. The expected channels are
             [t, h, w, is_vision_start, is_vision]. For still images,
             channel 3 carries the original grid extent and channel 4 is zero.
-        mrope_positions: Existing mrope positions (4, N) for entire sequence.
+        mrope_positions: Existing mrope positions (3, N) for entire sequence.
         num_computed_tokens: A number of computed tokens so far.
         vision_start_token_id: Token indicating start of vision media.
         image_token_id: Image token id
         video_token_id: Video token id
+        media_offsets: Physical starts of the full media placeholders.
+            Required for arbitrarily sliced Qwen3 videos, which can include
+            only timestamps or markers and no identifiable visual tokens.
 
     Returns:
         Tuple of (mrope_positions, mrope_position_delta).
@@ -218,142 +222,61 @@ def recompute_mrope_positions(
     media_mask = image_mask | video_mask
     text_mask = ~media_mask
 
-    # Early exit: no media in this chunk
-    if len(multimodal_positions) == 0:
-        delta = int((positions.max().item() + 1) - N) if positions.numel() else -N
-        return positions, delta
+    if media_offsets is not None and len(media_offsets) != len(multimodal_positions):
+        raise ValueError("Expected one physical offset per media slice")
 
-    total_mm_tokens = torch.count_nonzero(media_mask)
-    seen_mm_tokens = torch.count_nonzero(media_mask[:num_computed_tokens])
+    # Offsets refer to the complete placeholder, even on continuation chunks.
+    # Callers without offsets can locate image runs and whole videos by IDs.
+    cursor = num_computed_tokens
+    next_pos = None
+    for i, mm_pos in enumerate(multimodal_positions):
+        length = mm_pos.shape[1]
+        if not length:
+            continue
 
-    # Early exit: we've updated positions for all media tokens
-    # (and consequently - for all remaining text tokens)
-    if seen_mm_tokens == total_mm_tokens:
-        delta = int((positions.max().item() + 1) - N) if positions.numel() else -N
-        return positions, delta
-
-    vision_start_indices = (input_ids == vision_start_token_id).nonzero(as_tuple=True)[
-        0
-    ]
-
-    for mm_pos in multimodal_positions:
-        # Each mm_pos can be a complete embedding for single media
-        # or it can be a part of a single media (due to chunked prefill)
-
-        # Cases to cover
-        # - Current prefill chunk has no vision start indexes at all
-        # - Vision start token appeared in previous prefill round
-        # - Regular case
-        has_video_tokens = False
-        num_timestamp_tokens = 0
-        if mm_pos.shape[0] == 5 and mm_pos.shape[1] > 0:
-            # mm_pos[4, :] indicates which positions are for video embeddings.
-            # If there are no video embeddings, skip timestamp adjustment.
-            has_video_tokens = torch.any(mm_pos[4, :]).item()
-            if has_video_tokens:
-                # Channel 3 flags VISION_START tokens.  Timestamp tokens
-                # precede the first VISION_START, so its index gives us the
-                # exact timestamp count.  This is robust even when early
-                # frames have all their video tokens pruned (which would
-                # push argmax(channel 4) far into a later frame).
-                first_vs = (mm_pos[3, :] == 1).nonzero(as_tuple=True)[0]
-                num_timestamp_tokens = first_vs[0].item() if len(first_vs) > 0 else 0
-
-        seen_vision_start_indices = vision_start_indices[
-            vision_start_indices < num_computed_tokens
-        ]
-
-        if len(seen_vision_start_indices):
-            # If we have encountered some vision start indexes,
-            # then we should check the condition:
-            # | --- prefill 1 ------| ---- prefill 2 ----- |
-            # | TTTTTTTTTSVVVVVVVVVV|VVVVVVTTTTTTTTTTTTTTTT|
-            last_vision_start_token = seen_vision_start_indices[-1]
-            seem_mm_tokens_before_last_vision_start = torch.count_nonzero(
-                media_mask[:last_vision_start_token]
-            )
-            in_the_middle_of_media = (
-                seen_mm_tokens > seem_mm_tokens_before_last_vision_start
-            )
-            # A chunk can end immediately after vision_start, before the
-            # first image embedding. Videos may also have timestamp tokens.
-            if (
-                not in_the_middle_of_media
-                and mm_pos.shape[0] == 5
-                and num_computed_tokens > last_vision_start_token
-                and num_computed_tokens
-                <= last_vision_start_token + num_timestamp_tokens + 1
-            ):
-                in_the_middle_of_media = True
-
-            if in_the_middle_of_media:
-                mm_embeddings_seen = (
-                    seen_mm_tokens - seem_mm_tokens_before_last_vision_start
-                )
-                global_mm_start = last_vision_start_token
-            else:
-                # We have completed previous mm_embedding part and
-                # ready to start a new one
-                next_vision_start_token = vision_start_indices[
-                    vision_start_indices >= num_computed_tokens
-                ][0]
-                mm_embeddings_seen = 0
-                global_mm_start = next_vision_start_token
-
+        if media_offsets is not None:
+            origin = media_offsets[i]
+            start = max(origin, cursor)
+        elif mm_pos.shape[0] == 5 and mm_pos[4].any():
+            # A full Qwen3 video includes timestamp text and vision markers.
+            # The placeholder may have all video tokens in its first frame.
+            markers = (mm_pos[3] == 1).nonzero(as_tuple=True)[0]
+            prefix = int(markers[0]) if len(markers) else 0
+            starts = (input_ids[cursor:] == vision_start_token_id).nonzero(
+                as_tuple=True
+            )[0]
+            origin = start = cursor + int(starts[0]) - prefix
         else:
-            # If there were no vision start indexes so far,
-            # let's find first vision start index
-            next_vision_start_token = vision_start_indices[
-                vision_start_indices >= num_computed_tokens
-            ][0]
+            # The next physical media token may be separated from the
+            # previous slice by an arbitrary number of text and marker IDs.
+            remaining = media_mask[cursor:].nonzero(as_tuple=True)[0]
+            if not len(remaining):
+                break
+            start = cursor + int(remaining[0])
+            starts = (input_ids[:start] == vision_start_token_id).nonzero(
+                as_tuple=True
+            )[0]
+            origin = int(starts[-1]) + 1 if len(starts) else start
 
-            mm_embeddings_seen = 0
-            global_mm_start = next_vision_start_token
+        end = start + length
+        if origin < 0 or start < cursor or end > N:
+            raise ValueError("Invalid multimodal slice in prompt")
+        base = positions[-1, origin - 1] + 1 if origin else 0
+        positions[:, start:end] = mm_pos[:3] + base
 
-        # For Qwen3 VL, mm_pos includes timestamp tokens before vision_start
-        # when starting a new media. Adjust global_mm_start to point to where
-        # the sequence actually begins (before timestamp tokens).
-        adjusted_for_timestamps = False
-        if mm_pos.shape[0] == 5 and mm_embeddings_seen == 0 and has_video_tokens:
-            # NOTE: -1 is because there is a vision start token right after
-            # timestamp tokens before any video embeddings appear.
-
-            # Adjust global_mm_start to point to the first timestamp token
-            # instead of the vision_start token.
-            global_mm_start -= num_timestamp_tokens
-            adjusted_for_timestamps = True
-
-        # Offset calculation depends on whether we adjusted for timestamp tokens
-        if adjusted_for_timestamps:
-            # Start from position before the first timestamp token
-            base = positions[-1, global_mm_start - 1] + 1
-            local_start = global_mm_start + mm_embeddings_seen
-        else:
-            # Original logic: start after vision_start_token
-            base = positions[-1, global_mm_start] + 1
-            local_start = global_mm_start + 1 + mm_embeddings_seen
-
-        local_end = local_start + mm_pos.shape[1]
-        positions[:, local_start:local_end] = mm_pos[0:3] + base
-
-        # For Qwen3 VL (5-channel), use the maximum position reached across
-        # all tokens (both video and text) in all dimensions (t, h, w).
-        # For Qwen2.5 VL (4-channel), mm_pos[3, 0] is the max width.
         if mm_pos.shape[0] == 5:
-            offset = mm_pos[0:3, :].max() + base + 1
-            if not has_video_tokens:
-                # The largest surviving image coordinate can be smaller
-                # than the original extent after PixelPrune.
-                offset = torch.maximum(offset, base + mm_pos[3, 0])
+            # For images channel 3 is the original span. For video it is
+            # a 0/1 marker, bounded by the span of any nonempty slice.
+            span = torch.maximum(mm_pos[:3].max() + 1, mm_pos[3, 0])
         else:
-            offset = mm_pos[3, 0] + base
+            span = mm_pos[3, 0]
 
-        text_pos_sum = torch.cumsum(text_mask[local_end:].long(), dim=0)
+        next_pos = base + span
+        cursor = end
+        text_pos_sum = torch.cumsum(text_mask[cursor:].long(), dim=0)
+        positions[:, cursor:] = text_pos_sum + next_pos - 1
 
-        positions[:, local_end:N] = text_pos_sum + offset - 1
-
-        # Include distance to the next vision start token
-        num_computed_tokens += mm_pos.shape[1]
-
-    mrope_positions_delta = (positions.max() + 1 - N).item()
-    return positions, mrope_positions_delta
+    # A prompt can end inside the original grid with no trailing text.
+    if cursor == N and next_pos is not None:
+        return positions, int(next_pos.item()) - N
+    return positions, int(positions.max().item()) + 1 - N if N else 0

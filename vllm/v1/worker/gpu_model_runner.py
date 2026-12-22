@@ -3098,6 +3098,12 @@ class GPUModelRunner(
 
         for req_id in self.input_batch.req_ids:
             mm_embeds_req: list[torch.Tensor] = []
+            media_offsets = (
+                []
+                if self.is_multimodal_pruning_enabled
+                and getattr(self.model, "supports_mrope_media_offsets", False)
+                else None
+            )
 
             num_scheduled_tokens = scheduler_output.num_scheduled_tokens[req_id]
             req_state = self.requests[req_id]
@@ -3150,6 +3156,8 @@ class GPUModelRunner(
                         req_start_pos + start_idx : req_start_pos + end_idx
                     ] |= is_embed
                 mm_embeds_req.append(mm_embeds_item)
+                if media_offsets is not None:
+                    media_offsets.append(start_pos)
 
             if self.is_multimodal_pruning_enabled and self.uses_mrope:
                 assert req_state.mrope_positions is not None
@@ -3159,7 +3167,12 @@ class GPUModelRunner(
                         input_ids=req_state.prompt_token_ids,
                         multimodal_embeddings=mm_embeds_req,
                         mrope_positions=req_state.mrope_positions,
-                        num_computed_tokens=req_state.num_computed_tokens,
+                        num_computed_tokens=num_computed_tokens,
+                        **(
+                            {"media_offsets": media_offsets}
+                            if media_offsets is not None
+                            else {}
+                        ),
                     )
                 )
                 req_state.mrope_positions.copy_(new_mrope_positions)
