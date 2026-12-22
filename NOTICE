@@ -1,0 +1,13 @@
+PixelPrune plugin for vLLM
+
+Adapted from https://github.com/OPPO-Mente-Lab/PixelPrune
+revision 8d347eb1bdec92c5991057e75d424ecc1ecfe53e (Apache-2.0).
+The original authors retain their copyrights.
+
+The native selector and position codec are adapted from
+https://github.com/nhsjgczryf/vllm at de17bf5411642e666fc5de01f4ebd776091ce20c
+(Apache-2.0, copyright contributors to the vLLM project).
+
+This independent fork modifies plugin packaging, registration, CPU selection,
+merged indices, position reconstruction and cache handling. It is not an
+official release of the original project or the vLLM project.
