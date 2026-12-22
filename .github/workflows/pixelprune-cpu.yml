@@ -29,27 +29,11 @@ jobs:
           uv pip install numpy==1.26.4 numba==0.65.0 pytest pillow transformers==4.57.6
           t=$PWD/.venv/lib/python3.12/site-packages/torch
           g++ -std=c++17 -O3 -march=native -DNDEBUG -fPIC -shared -I$t/include -I$t/include/torch/csrc/api/include csrc/pixel_prune.cpp -o verify/ops.so -L$t/lib -Wl,-rpath,$t/lib -ltorch_cpu -lc10 -fopt-info-vec-optimized=verify/vec.log
-          git show 9474fbdb0a766fcb232b88e71838f4eb50abf8a4:vllm/multimodal/pixelprune.py >verify/old.py
-          grep pixel_prune.cpp verify/vec.log || true
-      - name: Correctness and timings
+      - name: Source tests
         run: |
-          cd verify
-          set -euo pipefail
-          lscpu
-          ../.venv/bin/python fetch.py
-          taskset -c 0 ../.venv/bin/python oracle.py | tee parity.log
-          vmstat 1 4
-          taskset -c 0 ../.venv/bin/python bench.py >bench.log
-          ../.venv/bin/python summ.py >summary.log
-          head -14 summary.log
-          taskset -c 0 ../.venv/bin/python hfbench.py >hfbench.log
-          tail -2 hfbench.log
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: pixelprune-cpu
-          path: |
-            verify/*.log
-            verify/manifest.tsv
-            verify/raw.csv
-          retention-days: 3
+          uv pip install -r requirements/cpu.txt transformers==4.57.6 'numpy>=2,<2.4' torchvision==0.26.0+cpu torchaudio==2.11.0+cpu pytest
+          .venv/bin/python - <<'PY'
+          import pytest,torch
+          torch.ops.load_library('./verify/ops.so')
+          raise SystemExit(pytest.main(['--noconftest','-q','tests/models/multimodal/processing/test_pixelprune.py','tests/model_executor/test_qwen3_vl_mrope.py']))
+          PY
