@@ -72,7 +72,9 @@ from vllm.multimodal.evs import (
     compute_mrope_for_media,
     compute_retained_tokens_count,
     compute_retention_mask,
+    pack_evs_positions,
     recompute_mrope_positions,
+    split_evs_embeddings,
 )
 from vllm.multimodal.inputs import (
     MultiModalFeatureSpec,
@@ -1489,8 +1491,7 @@ class Qwen2_5_VLForConditionalGeneration(
 
         Returns:
             Tuple of image embeddings for each image item.
-            Resulting embeddings will have extra 4 channels for
-            computed mrope positions.
+            Each row includes four packed MRoPE fields.
         """
         merge_size = self.visual.spatial_merge_size
         grid_thw = image_input["image_grid_thw"]
@@ -1500,7 +1501,7 @@ class Qwen2_5_VLForConditionalGeneration(
             positions = compute_mrope_for_media(size, merge_size).to(
                 emb.device, non_blocking=True
             )
-            emb = torch.cat([emb, positions], dim=1)
+            emb = torch.cat([emb, pack_evs_positions(positions, emb.dtype)], dim=1)
             image_embeds_out.append(emb)
         image_embeds_split = image_embeds_out
         return tuple(image_embeds_split)
@@ -1546,8 +1547,7 @@ class Qwen2_5_VLForConditionalGeneration(
 
         Returns:
             Tuple of video embeddings for each video item.
-            Resulting embeddings will have extra 4 channels for
-            computed mrope positions.
+            Each row includes four packed MRoPE fields.
         """
         grid_thw = video_input["video_grid_thw"]
         assert grid_thw.ndim == 2
@@ -1582,7 +1582,7 @@ class Qwen2_5_VLForConditionalGeneration(
 
             emb = emb[retention_mask]
             positions = positions[retention_mask]
-            emb = torch.cat([emb, positions], dim=1)
+            emb = torch.cat([emb, pack_evs_positions(positions, emb.dtype)], dim=1)
             video_embeds_out.append(emb)
         return tuple(video_embeds_out)
 
@@ -1629,10 +1629,12 @@ class Qwen2_5_VLForConditionalGeneration(
         else:
             input_ids_t = async_tensor_h2d(input_ids, dtype=torch.long, device=device)
 
-        mm_embeddings_out = [mm[:, :-4] for mm in multimodal_embeddings]
-        mm_embeddings_pos = [
-            mm[:, -4:].permute(1, 0).long() for mm in multimodal_embeddings
-        ]
+        mm_embeddings_out = []
+        mm_embeddings_pos = []
+        for mm in multimodal_embeddings:
+            features, positions = split_evs_embeddings(mm, 4)
+            mm_embeddings_out.append(features)
+            mm_embeddings_pos.append(positions)
 
         positions, mrope_positions_delta = recompute_mrope_positions(
             input_ids_t,

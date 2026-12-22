@@ -79,7 +79,9 @@ from vllm.multimodal.evs import (
     compute_mrope_for_media,
     compute_retained_tokens_count,
     compute_retention_mask,
+    pack_evs_positions,
     recompute_mrope_positions,
+    split_evs_embeddings,
 )
 from vllm.multimodal.inputs import (
     MultiModalFeatureSpec,
@@ -2301,8 +2303,7 @@ class Qwen3VLForConditionalGeneration(
 
         Returns:
             Tuple of image embeddings for each image item.
-            Resulting embeddings will have extra 5 channels for
-            computed mrope positions, consistent with video embeddings.
+            Each row includes five packed MRoPE fields, as for video.
         """
         if self.is_multimodal_pruning_enabled:
             merge_size = self.visual.spatial_merge_size
@@ -2339,7 +2340,7 @@ class Qwen3VLForConditionalGeneration(
                     ],
                     dim=1,
                 )
-                emb = torch.cat([emb, positions], dim=1)
+                emb = torch.cat([emb, pack_evs_positions(positions, emb.dtype)], dim=1)
                 image_embeds_out.append(emb)
             image_embeds_split = tuple(image_embeds_out)
         return image_embeds_split
@@ -2359,8 +2360,8 @@ class Qwen3VLForConditionalGeneration(
 
         Returns:
             Tuple of video embeddings for each video item.
-            Resulting embeddings will have extra 5 channels for computed mrope
-            positions, and whether the index corresponds to a video embedding.
+            Each row includes five packed MRoPE fields for
+            positions and video flags.
         """
         grid_thw = video_input["video_grid_thw"]
         assert grid_thw.ndim == 2
@@ -2497,7 +2498,9 @@ class Qwen3VLForConditionalGeneration(
                 is_vision_start=is_vision_start,
                 retention_mask=retention_mask,
             )
-            to_concat.append(expanded_positions)
+            to_concat.append(
+                pack_evs_positions(expanded_positions, merged_embeddings.dtype)
+            )
 
         final_video_embeddings = torch.cat(to_concat, dim=-1)
 
@@ -2850,12 +2853,12 @@ class Qwen3VLForConditionalGeneration(
 
         mm_embeddings_out = []
         mm_embeddings_pos = []
-        # Strip position information from embeddings (last 5 channels)
         # For Qwen3 VL, handle potentially empty frames (from unpacking)
         for mm in multimodal_embeddings:
             if mm.shape[0] > 0:  # Only process non-empty frames
-                mm_embeddings_out.append(mm[:, :-5])
-                mm_embeddings_pos.append(mm[:, -5:].permute(1, 0).long())
+                features, positions = split_evs_embeddings(mm, 5)
+                mm_embeddings_out.append(features)
+                mm_embeddings_pos.append(positions)
             else:
                 # Empty frame - keep as is
                 mm_embeddings_out.append(mm)

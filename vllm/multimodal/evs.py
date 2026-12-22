@@ -142,6 +142,29 @@ def compute_mrope_for_media(
     return torch.stack([t_index, h_index, w_index, span.expand_as(t_index)], dim=1)
 
 
+def pack_evs_positions(positions: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """Keep integer metadata lossless in a row-sliceable encoder cache."""
+    if dtype in (torch.bfloat16, torch.float16):
+        # Every byte is exactly representable, including through numeric copies.
+        # Reinterpreting the bits directly as floats could produce NaNs.
+        return positions.long().contiguous().view(torch.uint8).to(dtype)
+    return positions
+
+
+def split_evs_embeddings(
+    embeddings: torch.Tensor, channels: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return the original features and channel-major integer positions."""
+    packed = embeddings.dtype in (torch.bfloat16, torch.float16)
+    width = channels * (8 if packed else 1)
+    features, positions = embeddings[:, :-width], embeddings[:, -width:]
+    if packed:
+        positions = positions.to(
+            torch.uint8, memory_format=torch.contiguous_format
+        ).view(torch.int64)
+    return features, positions.T.long()
+
+
 def recompute_mrope_positions(
     input_ids: torch.LongTensor,
     multimodal_positions: list[torch.Tensor],

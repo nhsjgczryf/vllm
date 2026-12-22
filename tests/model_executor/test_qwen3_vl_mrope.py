@@ -390,3 +390,82 @@ def test_evs_video_placeholder_length(counts):
         ids, [feature], cfg
     )
     assert pos.shape == (3, len(ids))
+
+
+@pytest.mark.parametrize(
+    ("dtype", "boundary"), [(torch.bfloat16, 256), (torch.float16, 2048)]
+)
+def test_evs_cached_image_and_video_precision(dtype, boundary):
+    from types import SimpleNamespace
+
+    cls = Qwen3VLForConditionalGeneration
+    cfg = DummyConfig()
+    cfg.vision_config.spatial_merge_size = 2
+    model = SimpleNamespace(
+        is_multimodal_pruning_enabled=True,
+        config=cfg,
+        visual=cfg.vision_config,
+        use_deepstack=False,
+        _tokenizer=SimpleNamespace(encode=lambda *args, **kwargs: [7]),
+        get_language_model=lambda: SimpleNamespace(
+            embed_input_ids=lambda ids: torch.zeros(len(ids), 3, dtype=dtype)
+        ),
+        _get_expanded_positions=lambda **kw: cls._get_expanded_positions(model, **kw),
+        get_mrope_input_positions=lambda **kw: cls._get_mrope_input_positions(
+            config=cfg, **kw
+        ),
+    )
+    # Keep original coordinates around the first inexact integer and
+    # drop the final column so that the span is not inferable from them.
+    indices = torch.tensor([0, 255, 256, 257, 259, 511, 513, 2048, 2049])
+    width = 2051
+    img = torch.arange(len(indices) * 3, dtype=dtype).view(-1, 3)
+    (image,) = cls._postprocess_image_embeds_evs(
+        model,
+        (img,),
+        {
+            "image_grid_thw": torch.tensor([[1, 2, 2 * width]]),
+            "keep_indices": [indices],
+        },
+    )
+    # Each dense frame has one timestamp, start marker, cell and end marker.
+    frames = boundary // 4 + 2
+    mask = torch.arange(frames) % 2 == 0
+    video = cls._create_final_video_embeddings(
+        model,
+        video_embeddings=torch.ones(int(mask.sum()), 3, dtype=dtype),
+        num_tokens_per_frame=mask.long().tolist(),
+        timestamps=list(range(frames)),
+        video_grid_thw=[frames, 2, 2],
+        retention_mask=mask,
+    )
+    assert image.dtype == video.dtype == dtype
+    image = image.clone()
+    video = video.clone()
+    # The scheduler places all retained video tokens in the first frame.
+    ids = [4] + [9] * len(indices) + [5]
+    origin = len(ids)
+    ids += [7, 4] + [3] * int(mask.sum()) + [5] + [7, 4, 5] * (frames - 1)
+    ids += [8]
+    grid = torch.zeros(3, width, dtype=torch.long)
+    grid[2] = torch.arange(width)
+    keep = torch.ones(frames * 4, dtype=torch.bool)
+    keep[2::4] = mask
+    expected = torch.cat(
+        [
+            torch.zeros(3, 1, dtype=torch.long),
+            grid[:, indices] + 1,
+            torch.full((3, 1), width + 1),
+            (torch.arange(frames * 4)[keep] + width + 2).expand(3, -1),
+            torch.full((3, 1), width + 2 + frames * 4),
+        ],
+        dim=1,
+    )
+    spans = [(1, image), (origin, video)]
+    for cuts in [
+        [],
+        [1, 2, origin - 1, origin, origin + 1, origin + boundary, len(ids) - 1],
+    ]:
+        pos, delta = _prefill(ids, spans, cuts)
+        assert torch.equal(pos, expected)
+        assert delta == expected.max().item() + 1 - len(ids)
