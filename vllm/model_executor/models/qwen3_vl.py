@@ -2836,7 +2836,10 @@ class Qwen3VLForConditionalGeneration(
         )
 
         # Tensors
-        input_ids_t = async_tensor_h2d(input_ids, device=device, dtype=torch.long)
+        if device.type == "cpu":
+            input_ids_t = torch.tensor(input_ids, device=device, dtype=torch.long)
+        else:
+            input_ids_t = async_tensor_h2d(input_ids, device=device, dtype=torch.long)
 
         mm_embeddings_out = []
         mm_embeddings_pos = []

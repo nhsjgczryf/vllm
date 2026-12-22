@@ -19,8 +19,6 @@ def test_packed_images(dtype, strided):
     x = pixels[:, None].expand(-1, 4 * 3 * 2 * 256).contiguous()
     x.view(-1, 3, 2, 256)[:, :, 1].random_()
     x = x.view(-1, 1536)
-    if strided:
-        x = x.repeat_interleave(2, dim=1)[:, ::2]
     grid = torch.tensor([[1, 2, 6], [1, 4, 4]])
     if dtype == torch.float32:
         # Use a power-of-two scale to make the boundary exactly representable.
@@ -28,6 +26,8 @@ def test_packed_images(dtype, strided):
         threshold = 4 / 256
     else:
         threshold = 4 / 255
+    if strided:
+        x = x.repeat_interleave(2, dim=1)[:, ::2]
     original = x.clone()
     for tau, expected in [(0, [0, 1, 2]), (threshold, [0, 2])]:
         first, second = select_merged_indices(x, grid, 2, 2, tau)
@@ -108,3 +108,14 @@ def test_pruned_image_evs_positions():
     )
     assert positions.tolist() == [[0, 1, 9, 10]] * 3
     assert delta == 7
+
+
+def test_signed_zero_and_nonuniform_std():
+    x = torch.zeros(8, 1536)
+    x[4:, 1] = -0.0
+    grid = torch.tensor([[1, 2, 4]])
+    assert select_merged_indices(x, grid, 2, 2, 0)[0].tolist() == [0]
+    x[4:, 512] = 0.25
+    std, mean = (0.5, 0.25, 0.5), (0.5, 0.5, 0.5)
+    assert select_merged_indices(x, grid, 2, 2, 0.0625, std, mean)[0].tolist() == [0]
+    assert select_merged_indices(x, grid, 2, 2, 0.0624, std, mean)[0].tolist() == [0, 1]
