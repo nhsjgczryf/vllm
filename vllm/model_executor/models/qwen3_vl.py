@@ -795,22 +795,6 @@ class Qwen3_VisionTransformer(nn.Module):
 
         return metadata
 
-    @staticmethod
-    def _select_packed_by_indices(
-        tensor: torch.Tensor,
-        grid_thw_list: list[list[int]],
-        keep_indices: list[torch.Tensor],
-    ) -> torch.Tensor:
-        """Select patches from a packed tensor according to keep_indices."""
-        selected = []
-        offset = 0
-        for seq_idx, (t, h, w) in enumerate(grid_thw_list):
-            seq_length = int(t) * int(h) * int(w)
-            indices = keep_indices[seq_idx].to(tensor.device)
-            selected.append(tensor[offset : offset + seq_length][indices])
-            offset += seq_length
-        return torch.cat(selected)
-
     def forward(
         self,
         x: torch.Tensor,
@@ -825,25 +809,32 @@ class Qwen3_VisionTransformer(nn.Module):
         grid_thw_list = grid_thw if isinstance(grid_thw, list) else grid_thw.tolist()
 
         if keep_indices is not None:
-            # PixelPrune: build encoder metadata manually after pruning.
+            merge = self.spatial_merge_unit
+            per_image_kept = [len(idx) * merge for idx in keep_indices]
+            if sum(per_image_kept) == hidden_states.shape[0]:
+                keep_indices = None
+
+        if keep_indices is not None:
+            # Combine image-local indices once. All four tensors use the
+            # same packed order, with consecutive patches per merged token.
+            offsets = []
+            offset = 0
+            for idx, (_, h, w) in zip(keep_indices, grid_thw_list):
+                offsets.append(idx + offset if offset else idx)
+                offset += h * w // merge
+            indices = offsets[0] if len(offsets) == 1 else torch.cat(offsets)
+            indices = indices.to(hidden_states.device, non_blocking=True)
+
+            def gather(x: torch.Tensor) -> torch.Tensor:
+                blocks = x.unflatten(0, (-1, merge))
+                return blocks.index_select(0, indices).flatten(0, 1)
+
             pos_embeds = self.fast_pos_embed_interpolate(grid_thw_list)
             rotary_cos, rotary_sin = self.rot_pos_emb(grid_thw_list)
+            hidden_states = gather(hidden_states) + gather(pos_embeds)
+            rotary_cos = gather(rotary_cos)
+            rotary_sin = gather(rotary_sin)
 
-            hidden_states = self._select_packed_by_indices(
-                hidden_states, grid_thw_list, keep_indices
-            )
-            pos_embeds = self._select_packed_by_indices(
-                pos_embeds, grid_thw_list, keep_indices
-            )
-            rotary_cos = self._select_packed_by_indices(
-                rotary_cos, grid_thw_list, keep_indices
-            )
-            rotary_sin = self._select_packed_by_indices(
-                rotary_sin, grid_thw_list, keep_indices
-            )
-            hidden_states = hidden_states + pos_embeds
-
-            per_image_kept = [len(idx) for idx in keep_indices]
             cu_seqlens = np.array([0] + list(np.cumsum(per_image_kept)), dtype=np.int32)
 
             sequence_lengths = MMEncoderAttention.maybe_compute_seq_lens(
@@ -1438,61 +1429,17 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
             pixel_values = processed_outputs.get("pixel_values")
             image_grid_thw = processed_outputs.get("image_grid_thw")
             if pixel_values is not None and image_grid_thw is not None:
-                from vllm.multimodal.pixelprune import (
-                    compute_pixel_prune_keep_indices,
-                )
+                from vllm.multimodal.pixelprune import select_merged_indices
 
-                vision_config = self.info.get_hf_config().vision_config
-                C = vision_config.in_channels
-                T = vision_config.temporal_patch_size
-                P = vision_config.patch_size
-
-                # Static images get T identical temporal copies; keep one
-                # frame to halve the PixelPrune feature dim with the same
-                # keep set.
-                frame0 = pixel_values.view(-1, C, T, P, P)[:, :, 0]
-
-                # Keep ``prepared_pv`` and ``effective_threshold`` in the
-                # same numerical space:
-                #   threshold == 0        : space doesn't matter (byte-hash)
-                #   threshold > 0, uniform std : rescale threshold by std,
-                #       skip the reverse-normalize multiply-add
-                #   threshold > 0, otherwise : reverse-normalize into pixel
-                #       space
-                if pixel_prune_threshold > 0:
-                    image_processor = self.info.get_image_processor()
-                    std = image_processor.image_std
-                    if all(s == std[0] for s in std):
-                        prepared_pv = frame0.reshape(
-                            frame0.shape[0], C * P * P
-                        ).contiguous()
-                        effective_threshold = pixel_prune_threshold / float(std[0])
-                    else:
-                        mean_t = torch.tensor(
-                            image_processor.image_mean,
-                            dtype=pixel_values.dtype,
-                        ).view(1, C, 1, 1)
-                        std_t = torch.tensor(
-                            std,
-                            dtype=pixel_values.dtype,
-                        ).view(1, C, 1, 1)
-                        prepared_pv = (
-                            (frame0 * std_t + mean_t)
-                            .reshape(frame0.shape[0], C * P * P)
-                            .contiguous()
-                        )
-                        effective_threshold = pixel_prune_threshold
-                else:
-                    prepared_pv = frame0.reshape(
-                        frame0.shape[0], C * P * P
-                    ).contiguous()
-                    effective_threshold = pixel_prune_threshold
-
-                processed_outputs["keep_indices"] = compute_pixel_prune_keep_indices(
-                    prepared_pv,
+                vision = self.info.get_hf_config().vision_config
+                processed_outputs["keep_indices"] = select_merged_indices(
+                    pixel_values,
                     image_grid_thw,
-                    vision_config.spatial_merge_size,
-                    threshold=effective_threshold,
+                    vision.spatial_merge_size,
+                    vision.temporal_patch_size,
+                    pixel_prune_threshold,
+                    processor.image_processor.image_std,
+                    processor.image_processor.image_mean,
                 )
 
         combined_outputs = dict(
@@ -1512,7 +1459,9 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
         # PixelPrune: register keep_indices field when present.
         if "keep_indices" in hf_inputs:
             cfg = dict(cfg)
-            cfg["keep_indices"] = MultiModalFieldConfig.batched("image")
+            cfg["keep_indices"] = MultiModalFieldConfig.batched(
+                "image", keep_on_cpu=True
+            )
         return cfg
 
     def _get_prompt_updates(
@@ -1538,7 +1487,7 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
             # count replaces the full grid count.
             keep_indices = out_item.get("keep_indices")
             if keep_indices is not None:
-                num_tokens = len(keep_indices.data) // merge_length
+                num_tokens = len(keep_indices.data)
             else:
                 grid_thw = out_item["image_grid_thw"].data
                 assert isinstance(grid_thw, torch.Tensor)
@@ -2306,7 +2255,7 @@ class Qwen3VLForConditionalGeneration(
         if keep_indices is None:
             sizes = (grid_thw.prod(-1) // merge_length).tolist()
         else:
-            sizes = [len(idx) // merge_length for idx in keep_indices]
+            sizes = [len(idx) for idx in keep_indices]
         return image_embeds.split(sizes)
 
     def _process_video_input(
@@ -2356,27 +2305,30 @@ class Qwen3VLForConditionalGeneration(
         """
         if self.is_multimodal_pruning_enabled:
             merge_size = self.visual.spatial_merge_size
-            merge_length = merge_size * merge_size
             grid_thw = image_input["image_grid_thw"]
             grid_thw_list = grid_thw.tolist()
             keep_indices_all = image_input.get("keep_indices")
             image_embeds_out = []
             for i, (emb, size) in enumerate(zip(image_embeds_split, grid_thw_list)):
-                positions = compute_mrope_for_media(size, merge_size).to(
-                    emb.device, non_blocking=True
-                )
-                # When PixelPrune is also active, the corresponding image
-                # embedding has been reduced to len(keep_indices)//merge_length
-                # rows. Index `positions` by the kept merged-token rows so
-                # the cat below aligns on dim 0.
-                if keep_indices_all is not None:
-                    keep_idx = keep_indices_all[i]
-                    if not isinstance(keep_idx, torch.Tensor):
-                        keep_idx = torch.as_tensor(keep_idx)
-                    merged_idx = (keep_idx[::merge_length] // merge_length).to(
-                        positions.device
+                if keep_indices_all is None:
+                    positions = compute_mrope_for_media(size, merge_size).to(
+                        emb.device, non_blocking=True
                     )
-                    positions = positions[merged_idx]
+                else:
+                    # EVS may recompute positions after image pruning. Carry the
+                    # full extent even when the last row or column was dropped.
+                    _, h, w = size
+                    width = w // merge_size
+                    idx = keep_indices_all[i]
+                    positions = torch.stack(
+                        (
+                            torch.zeros_like(idx),
+                            idx // width,
+                            idx % width,
+                            torch.full_like(idx, max(h, w) // merge_size),
+                        ),
+                        dim=1,
+                    ).to(emb.device, non_blocking=True)
                 positions = torch.cat(
                     [
                         positions,
@@ -2675,10 +2627,9 @@ class Qwen3VLForConditionalGeneration(
                 llm_grid_w = w // spatial_merge_size
                 # PixelPrune: use reduced token count when keep_indices
                 # is present.
-                merge_length = spatial_merge_size**2
                 keep_indices = mm_feature.data.get("keep_indices")
                 if keep_indices is not None:
-                    actual_num_tokens = len(keep_indices.data) // merge_length
+                    actual_num_tokens = len(keep_indices.data)
                 else:
                     actual_num_tokens = llm_grid_h * llm_grid_w
                 yield offset, llm_grid_h, llm_grid_w, actual_num_tokens
@@ -2739,7 +2690,6 @@ class Qwen3VLForConditionalGeneration(
         config: Qwen3VLConfig,
     ):
         spatial_merge_size = config.vision_config.spatial_merge_size
-        merge_length = spatial_merge_size**2
 
         # Build a map from offset → mm_feature for PixelPrune lookup.
         image_features = sorted(
@@ -2750,6 +2700,7 @@ class Qwen3VLForConditionalGeneration(
 
         llm_pos_ids_list = []
         st = 0
+        next_pos = 0
         for (
             offset,
             llm_grid_h,
@@ -2768,7 +2719,7 @@ class Qwen3VLForConditionalGeneration(
                 continue
 
             text_len = offset - st
-            st_idx = llm_pos_ids_list[-1].max() + 1 if len(llm_pos_ids_list) > 0 else 0
+            st_idx = next_pos
             llm_pos_ids_list.append(
                 np.broadcast_to(np.arange(text_len), (3, text_len)) + st_idx
             )
@@ -2784,28 +2735,15 @@ class Qwen3VLForConditionalGeneration(
                     keep_indices_tensor = raw_keep.data
 
             if keep_indices_tensor is not None:
-                # Convert patch-level keep_indices to merged-token indices.
-                if isinstance(keep_indices_tensor, torch.Tensor):
-                    keep_indices_np = keep_indices_tensor.cpu().numpy()
-                else:
-                    keep_indices_np = np.array(keep_indices_tensor)
-                merged_token_indices = keep_indices_np[::merge_length] // merge_length
-
-                # Recover (t, h, w) spatial coordinates from the flattened
-                # merged-token index, and shift them so the image starts
-                # right after the preceding text run.
-                tokens_per_frame = llm_grid_h * llm_grid_w
-                token_t = merged_token_indices // tokens_per_frame
-                token_hw = merged_token_indices % tokens_per_frame
-                token_h = token_hw // llm_grid_w
-                token_w = token_hw % llm_grid_w
-
+                # The selector already returns merged grid indices.
+                merged = np.asarray(keep_indices_tensor)
+                rows, cols = np.divmod(merged, llm_grid_w)
                 base = text_len + st_idx
-                frame_positions = np.stack(
-                    [token_t + base, token_h + base, token_w + base],
-                    axis=0,
-                )
-                llm_pos_ids_list.append(frame_positions)
+                frame_positions = np.stack((np.zeros_like(rows), rows, cols))
+                llm_pos_ids_list.append(frame_positions + base)
+                # Dropping columns from dense position IDs preserves the
+                # original grid extent, including for the last image.
+                next_pos = base + max(llm_grid_h, llm_grid_w)
             elif actual_num_tokens > expected_tokens_per_frame:
                 # Lumped placeholder: create grid positions for all "logical"
                 # frames represented.
@@ -2829,18 +2767,19 @@ class Qwen3VLForConditionalGeneration(
                 grid_indices = np.indices((1, llm_grid_h, llm_grid_w)).reshape(3, -1)
                 llm_pos_ids_list.append(grid_indices + text_len + st_idx)
 
+            if keep_indices_tensor is None:
+                next_pos = int(llm_pos_ids_list[-1].max()) + 1
             st = offset + actual_num_tokens
 
         if st < len(input_tokens):
-            st_idx = llm_pos_ids_list[-1].max() + 1 if len(llm_pos_ids_list) > 0 else 0
             text_len = len(input_tokens) - st
             llm_pos_ids_list.append(
-                np.broadcast_to(np.arange(text_len), (3, text_len)) + st_idx
+                np.broadcast_to(np.arange(text_len), (3, text_len)) + next_pos
             )
+            next_pos += text_len
 
         llm_positions = np.concatenate(llm_pos_ids_list, axis=1).reshape(3, -1)
-        mrope_position_delta = (llm_positions.max() + 1 - len(input_tokens)).item()
-        return torch.from_numpy(llm_positions), mrope_position_delta
+        return torch.from_numpy(llm_positions), next_pos - len(input_tokens)
 
     def recompute_mrope_positions(
         self,

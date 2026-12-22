@@ -195,7 +195,8 @@ def recompute_mrope_positions(
             of e.g. Qwen3 VL, where each video inputs are comprised of individual
             frames' embeddings, interleaved with embeddings for timestamp tokens,
             and vision start / end tokens. The expected channels are
-            [t, h, w, is_vision_start, is_vision].
+            [t, h, w, is_vision_start, is_vision]. For still images,
+            channel 3 carries the original grid extent and channel 4 is zero.
         mrope_positions: Existing mrope positions (4, N) for entire sequence.
         num_computed_tokens: A number of computed tokens so far.
         vision_start_token_id: Token indicating start of vision media.
@@ -274,13 +275,11 @@ def recompute_mrope_positions(
             in_the_middle_of_media = (
                 seen_mm_tokens > seem_mm_tokens_before_last_vision_start
             )
-            # For Qwen3 VL, we can be inside a media segment even before any
-            # video tokens appear (timestamp tokens are text). If we've passed
-            # the last vision_start token but haven't reached the first video
-            # embedding, treat this as "in the middle of media".
+            # A chunk can end immediately after vision_start, before the
+            # first image embedding. Videos may also have timestamp tokens.
             if (
                 not in_the_middle_of_media
-                and has_video_tokens
+                and mm_pos.shape[0] == 5
                 and num_computed_tokens > last_vision_start_token
                 and num_computed_tokens
                 <= last_vision_start_token + num_timestamp_tokens + 1
@@ -342,6 +341,10 @@ def recompute_mrope_positions(
         # For Qwen2.5 VL (4-channel), mm_pos[3, 0] is the max width.
         if mm_pos.shape[0] == 5:
             offset = mm_pos[0:3, :].max() + base + 1
+            if not has_video_tokens:
+                # The largest surviving image coordinate can be smaller
+                # than the original extent after PixelPrune.
+                offset = torch.maximum(offset, base + mm_pos[3, 0])
         else:
             offset = mm_pos[3, 0] + base
 
