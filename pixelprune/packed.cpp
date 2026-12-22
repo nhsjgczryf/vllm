@@ -11,8 +11,34 @@
 #include <cstring>
 #include <type_traits>
 #include <vector>
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
 
 namespace {
+
+bool byte_plane_matches(const uint8_t* x, const uint8_t* y, uint8_t limit) {
+  if (std::memcmp(x, y, 256) == 0) return true;
+  if (limit == 0) return false;
+#if defined(__SSE2__) || defined(_M_X64)
+  __m128i peak = _mm_setzero_si128();
+  for (int i = 0; i < 256; i += 16) {
+    const auto a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(x + i));
+    const auto b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(y + i));
+    const auto diff = _mm_sub_epi8(_mm_max_epu8(a, b), _mm_min_epu8(a, b));
+    peak = _mm_max_epu8(peak, diff);
+  }
+  const auto over = _mm_subs_epu8(peak, _mm_set1_epi8(static_cast<char>(limit)));
+  return _mm_movemask_epi8(_mm_cmpeq_epi8(over, _mm_setzero_si128())) == 0xffff;
+#else
+  uint8_t peak = 0;
+  for (int i = 0; i < 256; ++i) {
+    const uint8_t diff = std::max(x[i], y[i]) - std::min(x[i], y[i]);
+    peak = std::max(peak, diff);
+  }
+  return peak <= limit;
+#endif
+}
 
 // [merged tokens, 4 patches, 3 channels x 2 frames x 256 pixels].
 // Adjacent patch rows can have padding.
@@ -32,6 +58,8 @@ at::Tensor select_blocks(const at::Tensor& pixels, int64_t cols, double tau) {
     return float(T(float(T(float(a) * 0.5f)) + 0.5f));
   };
   auto differs = [&](T a, T b) {
+    if constexpr (std::is_same_v<T, uint8_t>)
+      return std::abs(int(a) - int(b)) > int(limit);
     return std::abs(float(T(normalize(a) - normalize(b)))) > limit;
   };
   auto similar = [&](const T* a, const T* b) {
@@ -42,6 +70,10 @@ at::Tensor select_blocks(const at::Tensor& pixels, int64_t cols, double tau) {
         const T* x = a + p * patch + c * 512;
         const T* y = b + p * patch + c * 512;
         if (differs(x[0], y[0]) || differs(x[255], y[255])) return false;
+        if constexpr (std::is_same_v<T, uint8_t>) {
+          if (!byte_plane_matches(x, y, static_cast<uint8_t>(limit))) return false;
+          continue;
+        }
         if (std::memcmp(x, y, 256 * sizeof(T)) == 0) continue;
         if constexpr (std::is_same_v<T, float>) {
           int bad = 0;
@@ -84,9 +116,11 @@ at::Tensor pixel_prune(const at::Tensor& pixels, int64_t cols,
   TORCH_CHECK(pixels.device().is_cpu() && pixels.dim() == 3 &&
               pixels.size(1) == 4 && pixels.size(2) == 1536 &&
               pixels.stride(2) == 1 && cols > 0 && pixels.size(0) > 0 &&
-              pixels.size(0) % cols == 0 && threshold >= 0 && threshold <= 1,
+              pixels.size(0) % cols == 0 && threshold >= 0 && threshold <= (pixels.scalar_type() == at::kByte ? 255 : 1),
               "Expected packed Qwen CPU image blocks and a valid grid");
   switch (pixels.scalar_type()) {
+    case at::kByte:
+      return select_blocks<uint8_t>(pixels, cols, threshold);
     case at::kFloat:
       return select_blocks<float>(pixels, cols, threshold);
     case at::kHalf:
@@ -94,7 +128,7 @@ at::Tensor pixel_prune(const at::Tensor& pixels, int64_t cols,
     case at::kBFloat16:
       return select_blocks<at::BFloat16>(pixels, cols, threshold);
     default:
-      TORCH_CHECK(false, "Expected float32, float16, or bfloat16");
+      TORCH_CHECK(false, "Expected uint8, float32, float16, or bfloat16");
   }
 }
 

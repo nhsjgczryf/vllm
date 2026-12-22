@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Qwen3-VL hooks for vLLM 0.18.0. Do not replace shared EVS functions."""
+"""Qwen3-VL hooks for the pinned vLLM snapshot. Do not replace shared EVS functions."""
 
 import os
 from functools import wraps
@@ -66,6 +66,9 @@ def _recompute(
     width = self.visual_dim + self.multiscale_dim
     features, metadata = [], []
     for mm in multimodal_embeddings:
+        if getattr(mm, "modality", None) == "prompt_embeds":
+            features.append(mm)
+            continue
         if not len(mm):
             features.append(mm[:, :width])
             continue
@@ -75,6 +78,26 @@ def _recompute(
     positions = mrope_positions.clone()
     cursor = num_computed_tokens
     next_pos = None
+    if metadata and isinstance(input_ids, torch.Tensor):
+        # MRv2 keeps both prompt IDs and positions on device. Avoid copying the
+        # prompt or synchronizing on each header. The host expects a CPU delta.
+        axis = torch.arange(len(input_ids), device=input_ids.device)
+        for pos in metadata:
+            tag, row = pos[0, 3], pos[0, 4]
+            marker = torch.where(
+                tag > 0, self.config.image_token_id, self.config.vision_start_token_id
+            )
+            match = (axis >= cursor) & (input_ids == marker)
+            first = torch.where(match, axis, len(input_ids)).amin()
+            origin = torch.where(row > 0, cursor - row, first + (tag + 1).clamp_max(0))
+            dest = origin + pos[:, 4]
+            prev = positions[-1].gather(0, (origin - 1).clamp_min(0).view(1))
+            base = torch.where(origin > 0, prev + 1, 0)
+            positions.index_copy_(1, dest, pos[:, :3].T + base)
+            cursor = dest[-1] + 1
+            next_pos = base + torch.where(tag > 0, tag, pos[:, :3].amax() + 1)
+            positions = torch.where(axis >= cursor, next_pos + axis - cursor, positions)
+        return tuple(features), positions, int((next_pos - cursor).item())
     if metadata:
         # vLLM keeps prompt positions on CPU. Transfer just the metadata once.
         if metadata[0].device != positions.device:
@@ -108,7 +131,7 @@ def _recompute(
         )
         delta = int(next_pos) - cursor
     else:
-        delta = int(positions.max()) + 1 - len(input_ids) if input_ids else 0
+        delta = int(positions.max()) + 1 - len(input_ids) if len(input_ids) else 0
     return tuple(features), positions, delta
 
 
@@ -119,17 +142,28 @@ def _identifier(original):
     def key(self, mm_hash, *args, **kwargs):
         cfg = self.model_config
         kind = cfg.hf_config.model_type
-        if kind in ("qwen3_vl", "qwen3_vl_moe", "qwen3_5", "qwen3_5_moe"):
+        if kind in (
+            "qwen3_vl",
+            "qwen3_vl_moe",
+            "qwen3_5",
+            "qwen3_5_moe",
+            "qwen4_exp",
+            "qwen4_moe",
+            "qwen4",
+        ):
             options = {
                 k: os.getenv("PIXELPRUNE_" + k, "")
                 for k in ("METHOD", "METRIC", "THRESHOLD", "ANCHORED")
             }
             mm_hash = MultiModalHasher.hash_kwargs(
-                plugin="pixelprune-merged-v1",
+                cfg.multimodal_config.mm_hasher_algorithm,
+                plugin="pixelprune-main-v2",
+                normalize=cfg.multimodal_config.mm_device_do_normalize,
                 media=mm_hash,
                 model=cfg.model,
                 dtype=str(cfg.dtype),
                 video_rate=cfg.multimodal_config.video_pruning_rate,
+                video_method=cfg.multimodal_config.video_pruning_method,
                 options=options,
             )
         return original(self, mm_hash, *args, **kwargs)
@@ -158,4 +192,6 @@ def install_evs(model, patch):
         )
         patch(model, "recompute_mrope_positions", _recompute)
     else:
-        raise RuntimeError("Unsupported vLLM plugin interfaces. Use vLLM 0.18.0.")
+        raise RuntimeError(
+            "Unsupported vLLM plugin interfaces. Use the pinned vLLM snapshot."
+        )

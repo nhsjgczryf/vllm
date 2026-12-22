@@ -53,6 +53,8 @@ def normalize_pixel_values_for_selector(pixel_values: torch.Tensor) -> torch.Ten
     C, T, H, W = 3, 2, 16, 16
     pv_reshaped = pixel_values.view(-1, C, T, H, W)
     frame_0 = pv_reshaped[:, :, 0, :, :]
+    if pixel_values.dtype == torch.uint8:
+        return frame_0.reshape(len(pixel_values), -1).float() / 255
     normalized = (frame_0 * 0.5) + 0.5
     return normalized.reshape(pixel_values.shape[0], -1)
 
@@ -66,95 +68,61 @@ def _unwrap_data(x: Any) -> Any:
 # ---------------------------------------------------------------------------
 
 
-# ======================= Patched Vision Transformer Forward =======================
-
-
-def _vt_forward(
-    self: Any,
-    x: torch.Tensor,
-    grid_thw: Any,
-    keep_indices: list[torch.Tensor] | None = None,
-) -> torch.Tensor:
-    """Patched VisionTransformer.forward: 支持 keep_indices 在 ViT 输入层裁剪 patch。
-
-    - 使用 MMEncoderAttention 计算 sequence_lengths / max_seqlen / cu_seqlens
-    - block.forward 传 sequence_lengths 参数
-    """
-    from vllm.model_executor.layers.attention.mm_encoder_attention import (
-        MMEncoderAttention,
-    )
-
-    if (
-        keep_indices is None
-        or sum(map(len, keep_indices)) * self.spatial_merge_size**2 == x.shape[0]
-    ):
-        return _orig(qwen3_vl.Qwen3_VisionTransformer, "forward")(
-            self, x, grid_thw=grid_thw
-        )
-
-    grid_thw_list = grid_thw if isinstance(grid_thw, list) else grid_thw.tolist()
-    hidden_states = self.patch_embed(
-        x.to(device=self.device, dtype=self.dtype, non_blocking=True)
-    )
-    pos_embeds = self.fast_pos_embed_interpolate(grid_thw_list)
-    rotary_pos_emb_cos, rotary_pos_emb_sin = self.rot_pos_emb(grid_thw_list)
-
-    # Transfer one index per block.
-    merge = self.spatial_merge_size**2
-    offsets = []
+def _sparse_vision(visual, pixels, grid, keep):
+    # Patch projection and input normalization are local to each patch.
+    # Select complete merge groups first and let the host run its own
+    # projection, residual fusion, attention and DeepStack.
+    merge = visual.spatial_merge_size**2
+    lengths = [len(idx) * merge for idx in keep]
+    if len(keep) != len(grid) or any(n == 0 for n in lengths):
+        raise ValueError("Expected nonempty indices for each image")
+    if sum(lengths) == len(pixels):
+        return visual(pixels, grid_thw=grid)
+    sizes = grid.tolist()
     offset = 0
-    for idx, (_, h, w) in zip(keep_indices, grid_thw_list):
-        offsets.append(idx + offset)
+    batch = []
+    for idx, (t, h, w) in zip(keep, sizes):
+        if t != 1 or len(idx) > h * w // merge:
+            raise ValueError("Invalid PixelPrune still image grid")
+        batch.append(idx + offset)
         offset += h * w // merge
-    indices = torch.cat(offsets).to(hidden_states.device, non_blocking=True)
+    indices = torch.cat(batch).to(visual.device, non_blocking=True)
 
-    def gather(tensor):
-        return tensor.unflatten(0, (-1, merge)).index_select(0, indices).flatten(0, 1)
+    def gather(x):
+        return x.unflatten(0, (-1, merge)).index_select(0, indices).flatten(0, 1)
 
-    hidden_states = gather(hidden_states) + gather(pos_embeds)
-    rotary_pos_emb_cos = gather(rotary_pos_emb_cos)
-    rotary_pos_emb_sin = gather(rotary_pos_emb_sin)
-    lens = [len(idx) * merge for idx in keep_indices]
-    cu_seqlens = np.array([0] + list(np.cumsum(lens)), dtype=np.int32)
-
-    sequence_lengths = MMEncoderAttention.maybe_compute_seq_lens(
-        self.attn_backend, cu_seqlens, self.device
-    )
-    max_seqlen = torch.tensor(
-        MMEncoderAttention.compute_max_seqlen(self.attn_backend, cu_seqlens),
-        dtype=torch.int32,
-    )
-    cu_seqlens = MMEncoderAttention.maybe_recompute_cu_seqlens(
-        self.attn_backend,
-        cu_seqlens,
-        self.hidden_size,
-        self.tp_size,
-        self.device,
-    )
-
-    hidden_states = hidden_states.unsqueeze(1)
-    deepstack_feature_lists = []
-    for layer_num, blk in enumerate(self.blocks):
-        hidden_states = blk(
-            hidden_states,
-            cu_seqlens=cu_seqlens,
-            rotary_pos_emb_cos=rotary_pos_emb_cos,
-            rotary_pos_emb_sin=rotary_pos_emb_sin,
-            max_seqlen=max_seqlen,
-            sequence_lengths=sequence_lengths,
-        )
-        if layer_num in self.deepstack_visual_indexes:
-            deepstack_merger_idx = self.deepstack_visual_indexes.index(layer_num)
-            deepstack_feature = self.deepstack_merger_list[deepstack_merger_idx](
-                hidden_states
-            )
-            deepstack_feature_lists.append(deepstack_feature)
-    hidden_states = self.merger(hidden_states)
-    output = torch.cat([hidden_states] + deepstack_feature_lists, dim=1)
-    return output
+    cos, sin = visual.rot_pos_emb(sizes)
+    cu = np.cumsum([0, *lengths], dtype=np.int32)
+    attn = qwen3_vl.MMEncoderAttention
+    backend = visual.attn_backend
+    metadata = {
+        "pos_embeds": gather(visual.fast_pos_embed_interpolate(sizes)),
+        "rotary_pos_emb_cos": gather(cos),
+        "rotary_pos_emb_sin": gather(sin),
+        "sequence_lengths": attn.maybe_compute_seq_lens(backend, cu, visual.device),
+        "max_seqlen": torch.tensor(
+            attn.compute_max_seqlen(backend, cu), dtype=torch.int32, device="cpu"
+        ),
+        "cu_seqlens": attn.maybe_recompute_cu_seqlens(
+            backend,
+            cu,
+            visual.hidden_size,
+            visual.tp_size,
+            visual.device,
+            fp8_padded_hidden_size=visual.fp8_padded_hidden_size,
+        ),
+    }
+    sparse = gather(pixels.to(visual.device, non_blocking=True))
+    return visual(sparse, grid_thw=grid, encoder_metadata=metadata)
 
 
-# ======================= Patched Model Functions =======================
+def _encoder_config(self):
+    # The graph replay path bypasses _process_image_input and assumes dense grids.
+    config = _orig(
+        qwen3_vl.Qwen3VLForConditionalGeneration, "get_encoder_cudagraph_config"
+    )(self)
+    config.modalities = [mod for mod in config.modalities if mod != "image"]
+    return config
 
 
 def _parse_image_input(self: Any, **kwargs: object) -> Any:
@@ -186,37 +154,17 @@ def _parse_image_input(self: Any, **kwargs: object) -> Any:
 
 def _process_image_input(self: Any, image_input: Any) -> tuple:
     """Patched _process_image_input: 将 keep_indices 传给 VisionTransformer。"""
-    grid_thw = image_input["image_grid_thw"]
-    assert grid_thw.ndim == 2
-    keep_indices = image_input.get("keep_indices")
-    if keep_indices is not None:
-        keep_indices = _unwrap_data(keep_indices)
-
-    if image_input["type"] == "image_embeds":
-        image_embeds = image_input["image_embeds"].type(self.visual.dtype)
-    else:
-        pixel_values = image_input["pixel_values"].type(self.visual.dtype)
-        if keep_indices is not None and self.use_data_parallel:
-            raise RuntimeError("PixelPrune (keep_indices) 不支持 data parallel 模式")
-        if self.use_data_parallel:
-            from vllm.model_executor.models.vision import (
-                run_dp_sharded_mrope_vision_model,
-            )
-
-            return run_dp_sharded_mrope_vision_model(
-                self.visual, pixel_values, grid_thw.tolist(), rope_type="rope_3d"
-            )
-        image_embeds = self.visual(
-            pixel_values, grid_thw=grid_thw, keep_indices=keep_indices
+    keep = image_input.get("keep_indices")
+    if keep is None:
+        return _orig(qwen3_vl.Qwen3VLForConditionalGeneration, "_process_image_input")(
+            self, image_input
         )
-
-    merge_size = self.visual.spatial_merge_size
-    merge_length = merge_size * merge_size
-    if keep_indices is None:
-        sizes = (grid_thw.prod(-1) // merge_length).tolist()
-    else:
-        sizes = [len(idx) for idx in keep_indices]
-    return image_embeds.split(sizes)
+    if self.use_data_parallel:
+        raise RuntimeError("PixelPrune requires tensor-parallel or single-device ViT")
+    output = _sparse_vision(
+        self.visual, image_input["pixel_values"], image_input["image_grid_thw"], keep
+    )
+    return output.split([len(idx) for idx in keep])
 
 
 def _get_mrope_input_positions(
@@ -231,16 +179,16 @@ def _get_mrope_input_positions(
     """
     spatial_merge_size = self.config.vision_config.spatial_merge_size
 
-    image_features = sorted(
-        [f for f in mm_features if f.modality == "image"],
-        key=lambda f: f.mm_position.offset,
-    )
+    image_features = [f for f in mm_features if f.modality == "image"]
     mm_feature_map = {f.mm_position.offset: f for f in image_features}
 
-    # Delegate to original static method for iteration
-    llm_pos_ids_list = []
-    st = 0
-    next_pos = 0
+    if not any("keep_indices" in f.data for f in image_features):
+        return _orig(
+            qwen3_vl.Qwen3VLForConditionalGeneration, "get_mrope_input_positions"
+        )(self, input_tokens, mm_features)
+
+    positions = []
+    st = next_pos = 0
     for (
         offset,
         llm_grid_h,
@@ -254,98 +202,43 @@ def _get_mrope_input_positions(
         vision_end_token_id=self.config.vision_end_token_id,
         spatial_merge_size=spatial_merge_size,
     ):
-        # Skip frames with 0 tokens (EVS)
-        if actual_num_tokens == 0:
-            continue
-
         text_len = offset - st
-        st_idx = next_pos
-
-        # Text positions
-        if text_len > 0:
-            text_positions = (
-                np.broadcast_to(np.arange(text_len), (3, text_len)) + st_idx
+        if text_len:
+            positions.append(
+                np.broadcast_to(np.arange(text_len), (3, text_len)) + next_pos
             )
-            llm_pos_ids_list.append(text_positions)
-            st_idx += text_len
-
-        # Check if this is an image with keep_indices
-        mm_feature = mm_feature_map.get(offset)
-        if mm_feature is not None:
-            ki_data = _unwrap_data(mm_feature.data.get("keep_indices"))
-            if ki_data is not None:
-                # PixelPrune: use keep_indices to compute correct spatial positions
-                keep_indices_tensor = ki_data
-                if isinstance(keep_indices_tensor, torch.Tensor):
-                    keep_indices_np = keep_indices_tensor.cpu().numpy()
-                else:
-                    keep_indices_np = np.array(keep_indices_tensor)
-
-                merged_indices = keep_indices_np
-                num_kept_tokens = len(merged_indices)
-                llm_w = llm_grid_w
-
-                # Recover spatial (t, h, w) coordinates from merged indices
-                token_t = merged_indices // (llm_grid_h * llm_w)
-                token_hw = merged_indices % (llm_grid_h * llm_w)
-                token_h = token_hw // llm_w
-                token_w = token_hw % llm_w
-
-                frame_positions = np.stack(
-                    [
-                        token_t + st_idx,
-                        token_h + st_idx,
-                        token_w + st_idx,
-                    ],
-                    axis=0,
-                )
-                llm_pos_ids_list.append(frame_positions)
-                next_pos = st_idx + max(llm_grid_h, llm_grid_w)
-                st = offset + num_kept_tokens
-                continue
-
-        # Default: handle normally (including lumped video placeholders)
-        expected_tokens_per_frame = llm_grid_h * llm_grid_w
-        if actual_num_tokens > expected_tokens_per_frame:
-            # Lumped placeholder
-            num_logical_frames = actual_num_tokens // expected_tokens_per_frame
-            remainder = actual_num_tokens % expected_tokens_per_frame
-            for _ in range(num_logical_frames):
-                grid_indices = np.indices((1, llm_grid_h, llm_grid_w)).reshape(3, -1)
-                llm_pos_ids_list.append(grid_indices + st_idx)
-                st_idx = int(llm_pos_ids_list[-1].max() + 1)
-                text_len = 0
-            if remainder > 0:
-                full_grid = np.indices((1, llm_grid_h, llm_grid_w)).reshape(3, -1)
-                llm_pos_ids_list.append(full_grid[:, :remainder] + st_idx)
-        else:
-            grid_indices = np.indices((1, llm_grid_h, llm_grid_w)).reshape(3, -1)
-            llm_pos_ids_list.append(grid_indices[:, :actual_num_tokens] + st_idx)
-
-        next_pos = int(llm_pos_ids_list[-1].max()) + 1
+            next_pos += text_len
+        extent = max(llm_grid_h, llm_grid_w)
+        image = mm_feature_map.get(offset)
+        keep = (
+            _unwrap_data(image.data.get("keep_indices")) if image is not None else None
+        )
+        if keep is not None:
+            idx = np.asarray(keep)
+            actual_num_tokens = len(idx)
+            positions.append(
+                np.stack([np.zeros_like(idx), idx // llm_grid_w, idx % llm_grid_w])
+                + next_pos
+            )
+        elif actual_num_tokens:
+            # Match the host's lumped video placeholders, including empty frames.
+            frame, cell = np.divmod(
+                np.arange(actual_num_tokens), llm_grid_h * llm_grid_w
+            )
+            positions.append(
+                np.stack([np.zeros_like(cell), cell // llm_grid_w, cell % llm_grid_w])
+                + next_pos
+                + frame * extent
+            )
+        next_pos += extent
         st = offset + actual_num_tokens
-
-    # Trailing text
-    if st < len(input_tokens):
-        st_idx = next_pos
-        text_len = len(input_tokens) - st
-        llm_pos_ids_list.append(
-            np.broadcast_to(np.arange(text_len), (3, text_len)) + st_idx
-        )
-
-        next_pos += text_len
-
-    llm_positions = np.concatenate(llm_pos_ids_list, axis=1).reshape(3, -1)
-    if llm_positions.shape[1] != len(input_tokens):
-        raise ValueError(
-            f"Position count mismatch: got {llm_positions.shape[1]}, "
-            f"expected {len(input_tokens)}"
-        )
-    mrope_position_delta = next_pos - len(input_tokens)
-    return torch.from_numpy(llm_positions), mrope_position_delta
-
-
-# ======================= Patched Processor =======================
+    tail = len(input_tokens) - st
+    if tail:
+        positions.append(np.broadcast_to(np.arange(tail), (3, tail)) + next_pos)
+    result = np.concatenate(positions, axis=1)
+    if result.shape[1] != len(input_tokens):
+        raise ValueError("PixelPrune placeholder length mismatch")
+    return torch.from_numpy(result), next_pos + tail - len(input_tokens)
 
 
 def _dummy_images(self, **kwargs):
@@ -367,30 +260,6 @@ def _dummy_images(self, **kwargs):
     return [Image.fromarray(plane).convert("RGB")] * len(images)
 
 
-def _main(
-    self,
-    prompt,
-    mm_items,
-    hf_processor_mm_kwargs,
-    tokenization_kwargs,
-    *,
-    enable_hf_prompt_update,
-):
-    # HF expands string prompts to dense placeholder lengths. Use vLLM's
-    # token-prompt path so that _get_prompt_updates uses retained counts.
-    if self._pixelprune_enabled and "image" in mm_items:
-        enable_hf_prompt_update = False
-    original = _orig(qwen3_vl.Qwen3VLMultiModalProcessor, "_apply_hf_processor_main")
-    return original(
-        self,
-        prompt,
-        mm_items,
-        hf_processor_mm_kwargs,
-        tokenization_kwargs,
-        enable_hf_prompt_update=enable_hf_prompt_update,
-    )
-
-
 def _mmp_init(self: Any, *args: Any, **kwargs: Any) -> None:
     _orig(qwen3_vl.Qwen3VLMultiModalProcessor, "__init__")(self, *args, **kwargs)
     self._pixelprune_enabled = os.environ.get("PIXELPRUNE_ENABLED", "true").lower() in (
@@ -400,21 +269,16 @@ def _mmp_init(self: Any, *args: Any, **kwargs: Any) -> None:
     )
 
 
-def _mmp_call_hf(
-    self: Any,
-    prompt: str,
-    mm_data: Mapping[str, object],
-    mm_kwargs: Mapping[str, object],
-    tok_kwargs: Mapping[str, object],
-) -> Any:
-    """Patched _call_hf_processor: 计算 keep_indices 并注入到输出。"""
-    out = _orig(qwen3_vl.Qwen3VLMultiModalProcessor, "_call_hf_processor")(
-        self, prompt, mm_data, mm_kwargs, tok_kwargs
+def _mmp_call_hf(self, mm_data, hf_processor_mm_kwargs, processed_data):
+    out = _orig(qwen3_vl.Qwen3VLMultiModalProcessor, "_postprocess_hf_mm_data")(
+        self, mm_data, hf_processor_mm_kwargs, processed_data
     )
     if self._pixelprune_enabled:
         pixel_values = out.get("pixel_values")
         image_grid_thw = out.get("image_grid_thw")
         if pixel_values is not None and image_grid_thw is not None:
+            if not pixel_values.is_cpu:
+                raise ValueError("PixelPrune requires CPU processor output")
             spatial_merge_size = (
                 self.info.get_hf_config().vision_config.spatial_merge_size
             )
@@ -562,10 +426,14 @@ def _patch(cls: type, name: str, fn: Any) -> None:
 
 
 _PATCHES = [
+    (
+        qwen3_vl.Qwen3VLForConditionalGeneration,
+        "get_encoder_cudagraph_config",
+        _encoder_config,
+    ),
     (qwen3_vl.Qwen3VLDummyInputsBuilder, "_get_dummy_images", _dummy_images),
-    (qwen3_vl.Qwen3VLMultiModalProcessor, "_apply_hf_processor_main", _main),
     (qwen3_vl.Qwen3VLMultiModalProcessor, "__init__", _mmp_init),
-    (qwen3_vl.Qwen3VLMultiModalProcessor, "_call_hf_processor", _mmp_call_hf),
+    (qwen3_vl.Qwen3VLMultiModalProcessor, "_postprocess_hf_mm_data", _mmp_call_hf),
     (qwen3_vl.Qwen3VLMultiModalProcessor, "_get_mm_fields_config", _mmp_fields),
     (qwen3_vl.Qwen3VLMultiModalProcessor, "_get_prompt_updates", _mmp_prompt_updates),
     (
@@ -583,7 +451,6 @@ _PATCHES = [
         "get_mrope_input_positions",
         _get_mrope_input_positions,
     ),
-    (qwen3_vl.Qwen3_VisionTransformer, "forward", _vt_forward),
 ]
 
 
@@ -593,10 +460,12 @@ def apply_patches() -> None:
         return
     from .evs import install_evs
 
-    if hasattr(qwen3_vl.Qwen3_VisionTransformer, "prepare_encoder_metadata") or any(
+    if not hasattr(qwen3_vl.Qwen3_VisionTransformer, "prepare_encoder_metadata") or any(
         not hasattr(cls, name) for cls, name, _ in _PATCHES
     ):
-        raise RuntimeError("Unsupported Qwen3-VL interfaces. Use vLLM 0.18.0.")
+        raise RuntimeError(
+            "Unsupported Qwen3-VL interfaces. Use the pinned vLLM development snapshot."
+        )
     install_evs(qwen3_vl.Qwen3VLForConditionalGeneration, _patch)
     for cls, name, fn in _PATCHES:
         _patch(cls, name, fn)

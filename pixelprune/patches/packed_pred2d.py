@@ -1,4 +1,4 @@
-"""Optional CPU fast path for normalized Qwen still images in the vLLM plugin."""
+"""Optional CPU fast path for packed Qwen still images in the vLLM plugin."""
 
 import os
 
@@ -28,6 +28,13 @@ def _matches(pixels, a, b, block, threshold):
             start = channel * 512
             left = pixels[a * block + patch]
             right = pixels[b * block + patch]
+            if pixels.itemsize == 1:
+                maximum = 0
+                for i in range(start, start + 256):
+                    maximum = max(maximum, abs(np.int32(left[i]) - np.int32(right[i])))
+                if maximum > threshold:
+                    return False
+                continue
             for edge in (start, start + 255):
                 if (
                     abs((left[edge] * half + half) - (right[edge] * half + half))
@@ -81,7 +88,8 @@ def select_packed(pixel_values, image_grid_thw, merge):
     if (
         pixel_values.device.type != "cpu"
         or image_grid_thw.device.type != "cpu"
-        or pixel_values.dtype not in (torch.float32, torch.bfloat16, torch.float16)
+        or pixel_values.dtype
+        not in (torch.uint8, torch.float32, torch.bfloat16, torch.float16)
         or pixel_values.ndim != 2
         or pixel_values.shape[1] != 1536
         or merge != 2
@@ -101,8 +109,19 @@ def select_packed(pixel_values, image_grid_thw, merge):
     if not 0 <= tau <= 1 or (tau and not selector.anchored):
         return None
 
+    if pixel_values.dtype == torch.uint8:
+        # Compare in byte space. Correct multiplication rounding at boundaries.
+        limit = int(tau * 255)
+        tau = limit - int(limit / 255 > tau)
     native = _packed is not None and pixel_values.stride(1) == 1
-    if not native and (njit is None or pixel_values.dtype != torch.float32):
+    if not native and pixel_values.dtype == torch.uint8 and njit is None:
+        raw = pixel_values.unflatten(1, (3, 2, 256))[:, :, 0].reshape(-1, 768)
+        return Pred2DSelector(method=metric, threshold=tau).select(
+            raw.float(), image_grid_thw, merge
+        )
+    if not native and (
+        njit is None or pixel_values.dtype not in (torch.uint8, torch.float32)
+    ):
         return None
     pixels = pixel_values.detach()
     if not native:

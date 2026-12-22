@@ -20,7 +20,7 @@ if os.getenv("PIXELPRUNE_BUILD_NATIVE") == "1":
 
 setup(
     name="pixelprune",
-    version="1.1.0",
+    version="1.2.0.dev1",
     ext_modules=extensions,
     cmdclass=commands,
     description="PixelPrune: Pixel-Level Adaptive Visual Token Reduction via Predictive Coding",

@@ -10,7 +10,7 @@ import torch
 from pixelprune.patches import packed_pred2d as pp
 
 
-def run():
+def run(dtype):
     assert pp._packed is not None and pp.njit is not None
     torch.set_num_threads(1)
     torch.manual_seed(57)
@@ -26,6 +26,8 @@ def run():
             pixels[:3072].zero_()
         elif kind == "low-contrast":
             pixels.mul_(0.01)
+        raw = ((pixels + 1) * 127.5).round().byte()
+        data = raw if dtype == torch.uint8 else raw.float() / 127.5 - 1
         for tau in [0, 4 / 255]:
             os.environ["PIXELPRUNE_THRESHOLD"] = str(tau)
             times = {"cpp": [], "numba": []}
@@ -36,7 +38,7 @@ def run():
                     pp._packed = native if name == "cpp" else None
                     start = time.perf_counter_ns()
                     thread = time.thread_time_ns()
-                    results[name] = pp.select_packed(pixels, grid, 2)[0]
+                    results[name] = pp.select_packed(data, grid, 2)[0]
                     elapsed = (time.thread_time_ns() - thread) / 1e6
                     duration = (time.perf_counter_ns() - start) / 1e6
                     if run_id >= 6:
@@ -44,6 +46,7 @@ def run():
                         cpu[name].append(elapsed)
                 assert torch.equal(results["cpp"], results["numba"])
             print(
+                dtype,
                 kind,
                 round(tau * 255),
                 len(results["cpp"]),
@@ -63,4 +66,5 @@ def run():
 
 
 if __name__ == "__main__":
-    run()
+    run(torch.uint8)
+    run(torch.float32)

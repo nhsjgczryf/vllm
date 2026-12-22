@@ -61,3 +61,25 @@ def test_strided_native(monkeypatch, dtype, threshold):
         )
         actual = select_packed(pixels, grid, 2)
         assert all(torch.equal(a, b) for a, b in zip(expected, actual))
+
+
+@pytest.mark.parametrize("level", [0, 1, 2, 4, 8, 16, 127, 254, 255])
+def test_byte_boundary(monkeypatch, level):
+    from pixelprune.patches import packed_pred2d as pp
+
+    monkeypatch.setenv("PIXELPRUNE_THRESHOLD", str(level / 255))
+    values = torch.tensor(
+        [0, level, min(255, level + 1), 255, 0, 255, 0], dtype=torch.uint8
+    )
+    pixels = torch.zeros(29, 1544, dtype=torch.uint8)[1:, :1536]
+    planes = pixels.view(-1, 3, 2, 256)
+    planes[:, :, 1].random_()
+    planes[3::4, 2, 0, 255] = values
+    grid = torch.tensor([[1, 2, 6], [1, 4, 4]])
+    expected = compute_merged_keep_indices(
+        planes[:, :, 0].float().reshape(-1, 768), grid, threshold=level
+    )
+    for backend in [pp._packed, None]:
+        monkeypatch.setattr(pp, "_packed", backend)
+        got = pp.select_packed(pixels, grid, 2)
+        assert [idx.tolist() for idx in got] == [idx.tolist() for idx in expected]
