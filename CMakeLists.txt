@@ -307,6 +307,7 @@ endif()
 #
 
 set(VLLM_EXT_SRC
+  "csrc/pixel_prune.cpp"
   "csrc/quantization/activation_kernels.cu"
   "csrc/torch_bindings.cpp")
 
