@@ -1,13 +1,13 @@
-# PixelPrune 1.2.0.dev1 for vLLM
+# PixelPrune 1.2.0 for vLLM
 
-Independent fork of [PixelPrune](https://github.com/OPPO-Mente-Lab/PixelPrune/tree/8d347eb1bdec92c5991057e75d424ecc1ecfe53e), distributed under Apache-2.0. See [NOTICE](NOTICE) for provenance. This development build targets [vLLM main at 1d2250209](https://github.com/vllm-project/vllm/commit/1d22502093e57b0b8edbe2a4ee9d5c5ad42c80c2). Use the host's matching PyTorch and Transformers versions. The [0.18.0 plugin](https://github.com/nhsjgczryf/vllm/tree/pixelprune-plugin) remains separate. No changes to the vLLM wheel are required. Do not install alongside the original pixelprune distribution or a vLLM build with native PixelPrune.
+Independent fork of [PixelPrune](https://github.com/OPPO-Mente-Lab/PixelPrune/tree/8d347eb1bdec92c5991057e75d424ecc1ecfe53e), distributed under Apache-2.0. See [NOTICE](NOTICE) for provenance. This build targets [vLLM 0.36.0](https://github.com/vllm-project/vllm/commit/770a0d5eab903ce8c34f7fd24334cb190dabae94). The plugin was tested on 0.36.0rc1 and the 15 host integration files were checked for byte identity before publishing. Use the host's matching PyTorch and Transformers versions. The [0.18.0 plugin](https://github.com/nhsjgczryf/vllm/tree/pixelprune-plugin) remains separate. No changes to the vLLM wheel are required. Do not install alongside the original pixelprune distribution or a vLLM build with native PixelPrune.
 
 ## Install
 
 In an environment with the matching vLLM and PyTorch already installed, clone this branch and choose one build. Use the same wheel and settings in every worker.
 
 ```sh
-git clone --single-branch -b pixelprune-plugin-main https://github.com/nhsjgczryf/vllm.git
+git clone --single-branch -b pixelprune-plugin-v0.36.0 https://github.com/nhsjgczryf/vllm.git
 cd vllm
 # Portable plugin. Numba is optional for uint8 and FP32 inputs.
 python -m pip install .
