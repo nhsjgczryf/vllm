@@ -1316,6 +1316,12 @@ class Qwen2_5_VLForConditionalGeneration(
     ) -> tuple[torch.Tensor, int]:
         llm_pos_ids_list: list = []
         st = 0
+        next_pos = 0
+        video_lengths = {
+            f.mm_position.offset: f.mm_position.length
+            for f in mm_features
+            if f.modality == "video"
+        }
 
         for (
             offset,
@@ -1325,28 +1331,29 @@ class Qwen2_5_VLForConditionalGeneration(
             t_factor,
         ) in self.iter_mm_grid_thw(mm_features):
             text_len = offset - st
-            st_idx = llm_pos_ids_list[-1].max() + 1 if len(llm_pos_ids_list) > 0 else 0
             llm_pos_ids_list.append(
-                np.broadcast_to(np.arange(text_len), (3, text_len)) + st_idx
+                np.broadcast_to(np.arange(text_len), (3, text_len)) + next_pos
             )
 
             grid_indices = np.indices((llm_grid_t, llm_grid_h, llm_grid_w))
             if t_factor != 1.0:
                 grid_indices[0] = (grid_indices[0] * t_factor).astype(np.int64)
-            llm_pos_ids_list.append(grid_indices.reshape(3, -1) + text_len + st_idx)
-            st = offset + llm_grid_t * llm_grid_h * llm_grid_w
+            # EVS knows the placeholder length before encoding, but only the
+            # encoder knows which coordinates survive. Reserve exactly its rows.
+            grid = grid_indices.reshape(3, -1)
+            length = video_lengths.get(offset, grid.shape[1])
+            llm_pos_ids_list.append(grid[:, :length] + text_len + next_pos)
+            next_pos += text_len + int(grid[:, -1].max()) + 1
+            st = offset + length
 
         if st < len(input_tokens):
-            st_idx = llm_pos_ids_list[-1].max() + 1 if len(llm_pos_ids_list) > 0 else 0
             text_len = len(input_tokens) - st
             llm_pos_ids_list.append(
-                np.broadcast_to(np.arange(text_len), (3, text_len)) + st_idx
+                np.broadcast_to(np.arange(text_len), (3, text_len)) + next_pos
             )
 
         llm_positions = np.concatenate(llm_pos_ids_list, axis=1).reshape(3, -1)
-        mrope_position_delta = (llm_positions.max() + 1 - len(input_tokens)).item()
-
-        return torch.from_numpy(llm_positions), mrope_position_delta
+        return torch.from_numpy(llm_positions), next_pos - st
 
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
@@ -1547,15 +1554,12 @@ class Qwen2_5_VLForConditionalGeneration(
         grid_thw_list = grid_thw.tolist()
         merge_size = self.visual.spatial_merge_size
 
-        # Cast to long to match the original code
-        # https://github.com/huggingface/transformers/blob/41980ce93e775f6c88500c51c8db7946fc6a2add/src/transformers/models/qwen2_5_vl/modular_qwen2_5_vl.py#L491 # noqa
         second_per_grid_ts = video_input.get("second_per_grid_ts")
         if second_per_grid_ts is None:
             raise ValueError(
                 "second_per_grid_ts is required when video_pruning_rate > 0 "
                 "is enabled for video inputs, including the video_embeds path."
             )
-        second_per_grid_ts = second_per_grid_ts.long()
         tokens_per_second = self.config.vision_config.tokens_per_second
 
         video_embeds_out = []
@@ -1620,7 +1624,10 @@ class Qwen2_5_VLForConditionalGeneration(
         )
 
         # Tensors.
-        input_ids_t = async_tensor_h2d(input_ids, dtype=torch.long, device=device)
+        if device.type == "cpu":
+            input_ids_t = torch.tensor(input_ids, device=device, dtype=torch.long)
+        else:
+            input_ids_t = async_tensor_h2d(input_ids, dtype=torch.long, device=device)
 
         mm_embeddings_out = [mm[:, :-4] for mm in multimodal_embeddings]
         mm_embeddings_pos = [

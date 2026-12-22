@@ -112,21 +112,18 @@ def compute_mrope_for_media(
     Returns:
         Tensor of shape `(T * H * W, 4)` where last dimension
         represents mrope positions [0:3), while the last channel
-        contains value of llm_grid_w repeated for all positions.
+        contains the dense MRoPE span repeated for all positions.
     """
     llm_grid_t = video_size_thw[0]
     llm_grid_h = video_size_thw[1] // spatial_merge_size
     llm_grid_w = video_size_thw[2] // spatial_merge_size
 
+    # Match the dense NumPy path: scale before truncating to integer positions.
     t_index = (
-        (
-            torch.arange(llm_grid_t)
-            .view(-1, 1)
-            .expand(-1, llm_grid_h * llm_grid_w)
-            .mul(tokens_per_second * video_second_per_grid)
-        )
+        torch.arange(llm_grid_t, dtype=torch.float64)
+        .mul(tokens_per_second * video_second_per_grid)
         .long()
-        .flatten()
+        .repeat_interleave(llm_grid_h * llm_grid_w)
     )
     h_index = (
         torch.arange(llm_grid_h)
@@ -140,15 +137,9 @@ def compute_mrope_for_media(
         .expand(llm_grid_t, llm_grid_h, -1)
         .flatten()
     )
-    llm_grid_w = (
-        torch.tensor([llm_grid_w])
-        .view(1, 1, 1)
-        .expand(llm_grid_t, llm_grid_h, llm_grid_w)
-        .flatten()
-    )
-
-    positions = torch.stack([t_index, h_index, w_index, llm_grid_w], dim=1)
-    return positions
+    # Carry the full extent through both the retention mask and chunk slicing.
+    span = torch.maximum(t_index[-1], torch.maximum(h_index[-1], w_index[-1])) + 1
+    return torch.stack([t_index, h_index, w_index, span.expand_as(t_index)], dim=1)
 
 
 def recompute_mrope_positions(
@@ -190,7 +181,7 @@ def recompute_mrope_positions(
             If a given element is of shape (4, N), it is assumed to only describe
             positions for video / image embeddings. This is the case of e.g. Qwen2.5 VL,
             where each multimodal input is a contiguous chunk of embeddings.
-            The expected channels are [t, h, w, max_width].
+            The expected channels are [t, h, w, dense_span].
             If it is of shape (5, N), it is assumed to possibly describe positions for
             both video / image embeddings, as well as text embeddings. This is the case
             of e.g. Qwen3 VL, where each video inputs are comprised of individual
@@ -264,13 +255,9 @@ def recompute_mrope_positions(
         base = positions[-1, origin - 1] + 1 if origin else 0
         positions[:, start:end] = mm_pos[:3] + base
 
-        if mm_pos.shape[0] == 5:
-            # For images channel 3 is the original span. For video it is
-            # a 0/1 marker, bounded by the span of any nonempty slice.
-            span = torch.maximum(mm_pos[:3].max() + 1, mm_pos[3, 0])
-        else:
-            span = mm_pos[3, 0]
-
+        # Channel 3 is the dense span for images and Qwen2.5 videos, a
+        # 0/1 marker for Qwen3 videos, or just the width in legacy inputs.
+        span = torch.maximum(mm_pos[:3].max() + 1, mm_pos[3, 0])
         next_pos = base + span
         cursor = end
         text_pos_sum = torch.cumsum(text_mask[cursor:].long(), dim=0)
