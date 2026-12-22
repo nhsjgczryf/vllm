@@ -225,6 +225,7 @@ def test_match_qwen3vl_mrope_evs_on(
     assert not torch.equal(computed_mrope, expected_mrope_masked)
 
     _, actual_mrope, _ = Qwen3VLForConditionalGeneration._recompute_mrope_positions(
+        feature_width=hidden_size,
         input_ids=input_tokens_pruned,
         multimodal_embeddings=multimodal_embeddings,
         mrope_positions=computed_mrope,
@@ -237,7 +238,7 @@ def test_match_qwen3vl_mrope_evs_on(
     assert torch.equal(actual_mrope, expected_mrope_masked)
 
 
-def _prefill(ids, spans, cuts, *, offsets=True):
+def _prefill(ids, spans, cuts, *, offsets=True, feature_width=0):
     positions = torch.arange(len(ids)).repeat(3, 1)
     start = 0
     for end in [*cuts, len(ids)]:
@@ -249,6 +250,7 @@ def _prefill(ids, spans, cuts, *, offsets=True):
                 origins.append(origin)
         _, positions, delta = (
             Qwen3VLForConditionalGeneration._recompute_mrope_positions(
+                feature_width=feature_width,
                 input_ids=ids,
                 multimodal_embeddings=chunks,
                 mrope_positions=positions,
@@ -466,6 +468,27 @@ def test_evs_cached_image_and_video_precision(dtype, boundary):
         [],
         [1, 2, origin - 1, origin, origin + 1, origin + boundary, len(ids) - 1],
     ]:
-        pos, delta = _prefill(ids, spans, cuts)
+        pos, delta = _prefill(ids, spans, cuts, feature_width=3)
         assert torch.equal(pos, expected)
         assert delta == expected.max().item() + 1 - len(ids)
+
+
+def test_evs_deepstack_cache_width():
+    from types import SimpleNamespace
+
+    cls = Qwen3VLForConditionalGeneration
+    model = SimpleNamespace(
+        config=SimpleNamespace(
+            vision_start_token_id=4, image_token_id=9, video_token_id=3
+        ),
+        visual_dim=16,
+        multiscale_dim=48,
+        _recompute_mrope_positions=cls._recompute_mrope_positions,
+    )
+    ids = [4, 9, 5]
+    pos = torch.arange(3).repeat(3, 1)
+    cached = torch.zeros(1, 64 + 40, dtype=torch.bfloat16)
+    out, _, _ = cls.recompute_mrope_positions(model, ids, (cached,), pos, 0)
+    assert out[0].shape == (1, 64)
+    with pytest.raises(ValueError, match="64 feature and 40 position"):
+        cls.recompute_mrope_positions(model, ids, (cached[:, :69],), pos, 0)

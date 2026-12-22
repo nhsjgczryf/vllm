@@ -1632,7 +1632,9 @@ class Qwen2_5_VLForConditionalGeneration(
         mm_embeddings_out = []
         mm_embeddings_pos = []
         for mm in multimodal_embeddings:
-            features, positions = split_evs_embeddings(mm, 4)
+            features, positions = split_evs_embeddings(
+                mm, 4, self.config.vision_config.out_hidden_size
+            )
             mm_embeddings_out.append(features)
             mm_embeddings_pos.append(positions)
 

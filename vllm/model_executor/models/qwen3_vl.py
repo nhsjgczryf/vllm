@@ -2817,6 +2817,7 @@ class Qwen3VLForConditionalGeneration(
                 mrope_position_delta).
         """
         return self._recompute_mrope_positions(
+            feature_width=self.visual_dim + self.multiscale_dim,
             input_ids=input_ids,
             media_offsets=media_offsets,
             multimodal_embeddings=multimodal_embeddings,
@@ -2836,6 +2837,7 @@ class Qwen3VLForConditionalGeneration(
         vision_start_token_id: int,
         image_token_id: int,
         video_token_id: int,
+        feature_width: int,
         media_offsets: list[int] | None = None,
     ) -> tuple[MultiModalEmbeddings, torch.Tensor, int]:
         # Device
@@ -2856,7 +2858,7 @@ class Qwen3VLForConditionalGeneration(
         # For Qwen3 VL, handle potentially empty frames (from unpacking)
         for mm in multimodal_embeddings:
             if mm.shape[0] > 0:  # Only process non-empty frames
-                features, positions = split_evs_embeddings(mm, 5)
+                features, positions = split_evs_embeddings(mm, 5, feature_width)
                 mm_embeddings_out.append(features)
                 mm_embeddings_pos.append(positions)
             else:

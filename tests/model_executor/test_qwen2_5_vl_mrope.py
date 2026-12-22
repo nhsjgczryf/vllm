@@ -33,7 +33,9 @@ def test_legacy_portrait_width(suffix):
 @pytest.mark.parametrize("rate", [0.0, 0.5, 0.75])
 def test_evs_media_chunks(rate, trailing):
     config = SimpleNamespace(
-        vision_config=SimpleNamespace(spatial_merge_size=2, tokens_per_second=5),
+        vision_config=SimpleNamespace(
+            spatial_merge_size=2, tokens_per_second=5, out_hidden_size=2
+        ),
         vision_start_token_id=4,
         image_token_id=9,
         video_token_id=3,
@@ -127,7 +129,9 @@ def test_evs_media_chunks(rate, trailing):
 )
 def test_evs_long_video_precision(dtype, frames, rate):
     config = SimpleNamespace(
-        vision_config=SimpleNamespace(spatial_merge_size=2, tokens_per_second=2),
+        vision_config=SimpleNamespace(
+            spatial_merge_size=2, tokens_per_second=2, out_hidden_size=3
+        ),
         vision_start_token_id=4,
         image_token_id=9,
         video_token_id=3,

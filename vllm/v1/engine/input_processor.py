@@ -18,6 +18,8 @@ from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
 from vllm.multimodal.encoder_budget import MultiModalBudget
+from vllm.multimodal.evs import get_evs_cache_namespace
+from vllm.multimodal.hasher import MultiModalHasher
 from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.multimodal.utils import argsort_mm_positions
 from vllm.platforms import current_platform
@@ -56,6 +58,7 @@ class InputProcessor:
         self.renderer = renderer or renderer_from_config(vllm_config)
 
         self.supports_mm_inputs = mm_registry.supports_multimodal_inputs(model_config)
+        self.evs_cache_namespace = get_evs_cache_namespace(model_config)
         self.mm_encoder_cache_size = 0
         self.skip_prompt_length_check = False
         if self.supports_mm_inputs:
@@ -165,6 +168,7 @@ class InputProcessor:
     def _get_mm_identifier(
         self,
         mm_hash: str,
+        modality: str,
         lora_request: LoRARequest | None,
     ) -> str:
         """
@@ -172,6 +176,10 @@ class InputProcessor:
         vary depending on the LoRA request. Therefore, the mm_hash must be
         generated based on the LoRA request to prevent incorrect cache hits.
         """
+        if self.evs_cache_namespace and modality in ("image", "video"):
+            mm_hash = MultiModalHasher.hash_kwargs(
+                evs=self.evs_cache_namespace, modality=modality, mm_hash=mm_hash
+            )
         if (
             lora_request is None
             or self.lora_config is None
@@ -360,6 +368,7 @@ class InputProcessor:
                         modality=modality,
                         identifier=self._get_mm_identifier(
                             base_mm_hash,
+                            modality,
                             lora_request,
                         ),
                         mm_position=decoder_mm_positions[modality][idx],

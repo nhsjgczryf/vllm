@@ -12,6 +12,9 @@ import typing
 
 import torch
 
+if typing.TYPE_CHECKING:
+    from vllm.config import ModelConfig
+
 
 def compute_retained_tokens_count(
     tokens_per_frame: int, num_frames: int, q: float
@@ -142,6 +145,22 @@ def compute_mrope_for_media(
     return torch.stack([t_index, h_index, w_index, span.expand_as(t_index)], dim=1)
 
 
+def get_evs_cache_namespace(config: "ModelConfig") -> str:
+    """Version encoder outputs separately from the processor's raw media hash."""
+    mm = config.multimodal_config
+    if mm is None or not mm.is_multimodal_pruning_enabled():
+        return ""
+    kind = config.hf_config.model_type
+    if kind not in ("qwen2_5_vl", "qwen3_vl", "qwen3_vl_moe"):
+        return ""
+    # Bump when the position layout changes. User-provided UUIDs can bypass
+    # processor hashing, so include the options that change retained rows.
+    return (
+        f"evs-v2-{kind}-{config.dtype}-"
+        f"{mm.video_pruning_rate}-{mm.pixel_prune_threshold}"
+    )
+
+
 def pack_evs_positions(positions: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     """Keep integer metadata lossless in a row-sliceable encoder cache."""
     if dtype in (torch.bfloat16, torch.float16):
@@ -152,11 +171,18 @@ def pack_evs_positions(positions: torch.Tensor, dtype: torch.dtype) -> torch.Ten
 
 
 def split_evs_embeddings(
-    embeddings: torch.Tensor, channels: int
+    embeddings: torch.Tensor, channels: int, feature_width: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return the original features and channel-major integer positions."""
     packed = embeddings.dtype in (torch.bfloat16, torch.float16)
     width = channels * (8 if packed else 1)
+    expected = feature_width + width
+    if embeddings.ndim != 2 or embeddings.shape[1] != expected:
+        raise ValueError(
+            f"Incompatible EVS encoder cache: expected {feature_width} feature "
+            f"and {width} position columns, got shape {tuple(embeddings.shape)}. "
+            "Check encoder and decoder versions and regenerate the cache."
+        )
     features, positions = embeddings[:, :-width], embeddings[:, -width:]
     if packed:
         positions = positions.to(
